@@ -3,10 +3,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runClaudeStopHook } from '../../src/integrations/claude-hook.js';
-import { handleMcpRequest } from '../../src/integrations/mcp-server.js';
-import { runInit } from '../../src/integrations/init.js';
-import { EXIT_CODES } from '../../src/core/types.js';
+import { runClaudeStopHook, runInit } from '../src/cli.js';
+import { handleMcpRequest } from '../src/mcp.js';
+import { EXIT_CODES } from '../src/types.js';
 
 function makeTempGitRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mutaprobe-int-'));
@@ -23,12 +22,10 @@ describe('integrations (Stop hook, MCP server, init)', () => {
   it('Claude Stop hook fast-exits on non-test diffs, blocks CRITICAL theater, and enforces anti-loop cap', async () => {
     const dir = makeTempGitRepo();
     try {
-      // Source-only edit -> fast exit 0 in audit hook mode
       fs.writeFileSync(path.join(dir, 'index.ts'), 'export const x = 1;\n');
       const fast = await runClaudeStopHook({ cwd: dir });
       expect(fast.exitCode).toBe(EXIT_CODES.PASS);
 
-      // Hollow test with zero assertions -> blocks (exit 2) twice, then escalates (exit 0) on 3rd unchanged stop
       fs.writeFileSync(path.join(dir, 'index.test.ts'), `it('empty', () => { const a = 1; });\n`);
       const block1 = await runClaudeStopHook({ cwd: dir, maxBlocksPerTree: 2 });
       expect(block1.exitCode).toBe(EXIT_CODES.HOOK_BLOCK);
@@ -58,8 +55,10 @@ describe('integrations (Stop hook, MCP server, init)', () => {
         { jsonrpc: '2.0', id: 2, method: 'tools/list' },
         dir,
       );
-      const names = (listResp?.result as any).tools.map((t: any) => t.name);
-      expect(names).toEqual(['audit_tests', 'verify_diff']);
+      expect((listResp?.result as any).tools.map((t: any) => t.name)).toEqual([
+        'audit_tests',
+        'verify_diff',
+      ]);
 
       fs.writeFileSync(path.join(dir, 'bad.test.ts'), `it.skip('nope', () => {});\n`);
       const callResp = await handleMcpRequest(
@@ -84,7 +83,6 @@ describe('integrations (Stop hook, MCP server, init)', () => {
         '.github/workflows/mutaprobe.yml',
       ]);
 
-      // Run a second time -> idempotent, zero duplicate Stop hooks
       await runInit({ cwd: dir, all: true });
       const settings = JSON.parse(
         fs.readFileSync(path.join(dir, '.claude/settings.local.json'), 'utf8'),

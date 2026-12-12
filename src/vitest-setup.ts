@@ -11,7 +11,6 @@ function readActiveMutant(): number {
   }
 }
 
-// Set at module load time so top-level module evaluations observe the active mutant ID
 g.__MP_M__ = readActiveMutant();
 
 let currentHits = new Set<number>();

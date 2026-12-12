@@ -3,9 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { planMutantsForFile } from '../src/core/mutant-planner.js';
-import { buildSchemataPlan } from '../src/core/schemata-emitter.js';
-import { VitestAdapter } from '../src/runners/vitest-adapter.js';
+import { buildSchemataPlan, planMutantsForFile } from '../src/mutants.js';
+import { VitestAdapter } from '../src/vitest.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURE_DIR = path.join(ROOT_DIR, 'fixtures/vitest-app');

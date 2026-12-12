@@ -1,15 +1,57 @@
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { Vitest, TestSpecification } from 'vitest/node';
+import type { TestSpecification, Vitest } from 'vitest/node';
 import type {
   BaselineResult,
   MutantOutcome,
   MutantSite,
   SchemataPlan,
   TestRef,
-} from '../core/types.js';
-import { detectVitest, type RunnerAdapter, type RunnerOptions } from './adapter.js';
+} from './types.js';
+
+export interface RunnerOptions {
+  cwd: string;
+  timeoutMultiplier?: number;
+  minTimeoutMs?: number;
+}
+
+export interface RunnerAdapter {
+  readonly name: 'vitest';
+  detect(cwd: string): Promise<boolean>;
+  runBaseline(plan: SchemataPlan, options: RunnerOptions): Promise<BaselineResult>;
+  runMutant(mutant: MutantSite, coveringTests: TestRef[], options: RunnerOptions): Promise<MutantOutcome>;
+  dispose(): Promise<void>;
+}
+
+export async function detectVitest(cwd: string): Promise<boolean> {
+  for (const file of [
+    'vitest.config.ts',
+    'vitest.config.mts',
+    'vitest.config.js',
+    'vitest.config.mjs',
+    'vite.config.ts',
+    'vite.config.mts',
+  ]) {
+    if (fs.existsSync(path.join(cwd, file))) return true;
+  }
+  const pkgPath = path.join(cwd, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+        scripts?: Record<string, string>;
+      };
+      if (pkg.dependencies?.vitest || pkg.devDependencies?.vitest) return true;
+      if (pkg.scripts?.test && /\bvitest\b/.test(pkg.scripts.test)) return true;
+    } catch {
+      // ignore malformed package.json
+    }
+  }
+  return false;
+}
 
 function resolveSetupFilePath(): string {
   const selfPath = fileURLToPath(import.meta.url);
@@ -51,7 +93,6 @@ export class VitestAdapter implements RunnerAdapter {
     const setupFile = resolveSetupFilePath();
     const { createVitest } = await loadVitestNode(cwd);
 
-    // Build lookup by normalized absolute path
     const filesByAbs = new Map<string, { code: string; map: string }>();
     for (const [absPath, entry] of plan.filesByAbsPath.entries()) {
       filesByAbs.set(path.resolve(absPath), { code: entry.code, map: entry.map });
@@ -60,21 +101,14 @@ export class VitestAdapter implements RunnerAdapter {
     const prePlugin = {
       name: 'mutaprobe:schemata',
       enforce: 'pre' as const,
-      transform(code: string, id: string) {
+      transform(_code: string, id: string) {
         const cleanId = path.resolve(id.split('?')[0]);
         const schemata = filesByAbs.get(cleanId);
-        if (!schemata) return null;
-        return {
-          code: schemata.code,
-          map: schemata.map,
-        };
+        return schemata ? { code: schemata.code, map: schemata.map } : null;
       },
     };
 
-    const noopReporter = {
-      onInit() {},
-      onFinished() {},
-    };
+    const noopReporter = { onInit() {}, onFinished() {} };
 
     const vitest = await createVitest(
       'test',
@@ -92,11 +126,7 @@ export class VitestAdapter implements RunnerAdapter {
       },
       {
         plugins: [prePlugin],
-        server: {
-          fs: {
-            allow: [cwd, path.dirname(setupFile)],
-          },
-        },
+        server: { fs: { allow: [cwd, path.dirname(setupFile)] } },
       },
     );
 
@@ -131,7 +161,14 @@ export class VitestAdapter implements RunnerAdapter {
       };
     }
 
-    const runResult = await vitest.runTestSpecifications(specs, true);
+    const savedExitCode = process.exitCode;
+    let runResult;
+    try {
+      runResult = await vitest.runTestSpecifications(specs, true);
+    } finally {
+      process.exitCode = savedExitCode;
+    }
+
     const hitMap = new Map<number, TestRef[]>();
     const hitDedup = new Map<number, Set<string>>();
     this.testDurationsMs.clear();
@@ -141,9 +178,7 @@ export class VitestAdapter implements RunnerAdapter {
 
     for (const mod of runResult.testModules) {
       const modFile = path.resolve(mod.moduleId);
-      if (!mod.ok()) {
-        baselineOk = false;
-      }
+      if (!mod.ok()) baselineOk = false;
       for (const testCase of mod.children.allTests()) {
         const res = testCase.result();
         if (res.state === 'failed') {
@@ -197,18 +232,12 @@ export class VitestAdapter implements RunnerAdapter {
       throw new Error('VitestAdapter.runBaseline must be called before runMutant.');
     }
     if (coveringTests.length === 0) {
-      return {
-        mutant,
-        status: 'NO_COVERAGE',
-        coveringTests: [],
-        durationMs: 0,
-      };
+      return { mutant, status: 'NO_COVERAGE', coveringTests: [], durationMs: 0 };
     }
 
     const startMs = performance.now();
     const vitest = this.vitest;
 
-    // Collect distinct TestSpecifications covering this mutant
     const coveringFiles = [...new Set(coveringTests.map((t) => path.resolve(t.file)))];
     const specs: TestSpecification[] = [];
     for (const f of coveringFiles) {
@@ -216,15 +245,9 @@ export class VitestAdapter implements RunnerAdapter {
       if (spec) specs.push(spec);
     }
     if (specs.length === 0) {
-      return {
-        mutant,
-        status: 'NO_COVERAGE',
-        coveringTests,
-        durationMs: 0,
-      };
+      return { mutant, status: 'NO_COVERAGE', coveringTests, durationMs: 0 };
     }
 
-    // Compute adaptive timeout from baseline covering test durations
     const multiplier = options.timeoutMultiplier ?? 5;
     const minTimeoutMs = options.minTimeoutMs ?? 3000;
     let baselineSumMs = 0;
@@ -233,10 +256,7 @@ export class VitestAdapter implements RunnerAdapter {
     }
     const timeoutMs = Math.max(minTimeoutMs, Math.ceil(baselineSumMs * multiplier));
 
-    // Narrow execution to exact covering test names with fail-fast bail=1
-    const pattern = new RegExp(
-      coveringTests.map((t) => escapeRegExp(t.name)).join('|'),
-    );
+    const pattern = new RegExp(coveringTests.map((t) => escapeRegExp(t.name)).join('|'));
     vitest.provide('mutaprobeActiveMutant' as never, mutant.id as never);
     for (const project of vitest.projects) {
       project.provide('mutaprobeActiveMutant' as never, mutant.id as never);
@@ -265,21 +285,10 @@ export class VitestAdapter implements RunnerAdapter {
 
       const durationMs = Math.round(performance.now() - startMs);
       if (timedOut || outcome === 'TIMEOUT') {
-        return {
-          mutant,
-          status: 'KILLED_TIMEOUT',
-          coveringTests,
-          durationMs,
-        };
+        return { mutant, status: 'KILLED_TIMEOUT', coveringTests, durationMs };
       }
-
       if (outcome.unhandledErrors.length > 0) {
-        return {
-          mutant,
-          status: 'KILLED',
-          coveringTests,
-          durationMs,
-        };
+        return { mutant, status: 'KILLED', coveringTests, durationMs };
       }
 
       let executedTests = 0;
@@ -287,9 +296,7 @@ export class VitestAdapter implements RunnerAdapter {
         if (!coveringFileSet.has(path.resolve(mod.moduleId))) continue;
         for (const tc of mod.children.allTests()) {
           const res = tc.result();
-          if (res.state === 'passed' || res.state === 'failed') {
-            executedTests += 1;
-          }
+          if (res.state === 'passed' || res.state === 'failed') executedTests += 1;
           if (res.state === 'failed') {
             const isTimeoutErr = res.errors?.some((e) =>
               /timed out|timeout/i.test(String(e.message ?? '')),
@@ -304,12 +311,7 @@ export class VitestAdapter implements RunnerAdapter {
           }
         }
         if (!mod.ok()) {
-          return {
-            mutant,
-            status: 'KILLED',
-            coveringTests,
-            durationMs,
-          };
+          return { mutant, status: 'KILLED', coveringTests, durationMs };
         }
       }
 

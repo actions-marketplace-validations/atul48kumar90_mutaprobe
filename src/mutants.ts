@@ -1,9 +1,20 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import MagicString from 'magic-string';
 import ts from 'typescript';
-import type { FileDiffSpan, MutantKind, MutantOperatorId, MutantSite, Severity } from './types.js';
+import type {
+  FileDiffSpan,
+  MutantKind,
+  MutantOperatorId,
+  MutantSite,
+  SchemataFileResult,
+  SchemataPlan,
+  Severity,
+} from './types.js';
 
 const LOGGER_RECEIVERS = new Set(['console', 'logger', 'log']);
 const LOGGER_CALLEES = new Set(['debug', 'trace']);
+const TS_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts']);
 
 const BOUNDARY_FLIP: Partial<Record<ts.SyntaxKind, { from: string; to: string }>> = {
   [ts.SyntaxKind.LessThanToken]: { from: '<', to: '<=' },
@@ -56,10 +67,7 @@ function isPrunedNode(node: ts.Node): boolean {
   ) {
     return true;
   }
-  if (ts.isCallExpression(node) && isLoggerCall(node)) {
-    return true;
-  }
-  return false;
+  return ts.isCallExpression(node) && isLoggerCall(node);
 }
 
 export function planMutantsForFile(file: {
@@ -116,7 +124,6 @@ export function planMutantsForFile(file: {
     const isTopLevel = functionDepth === 0;
     const nextDepth = isFunctionLike(node) ? functionDepth + 1 : functionDepth;
 
-    // 1. Guard conditions (`if (cond)`) + 2. Early return guard (`if (cond) return ...`)
     if (ts.isIfStatement(node)) {
       const cond = node.expression;
       const condText = cond.getText(sf);
@@ -166,7 +173,6 @@ export function planMutantsForFile(file: {
       }
     }
 
-    // 3. Throw drop
     if (ts.isThrowStatement(node)) {
       addSite({
         node,
@@ -179,7 +185,6 @@ export function planMutantsForFile(file: {
       });
     }
 
-    // 4. Await drop
     if (ts.isAwaitExpression(node)) {
       const inner = node.expression.getText(sf);
       addSite({
@@ -193,7 +198,6 @@ export function planMutantsForFile(file: {
       });
     }
 
-    // 5. Catch block swallow
     if (ts.isCatchClause(node) && node.block.statements.length > 0) {
       const firstStmt = node.block.statements[0];
       const lastStmt = node.block.statements[node.block.statements.length - 1];
@@ -210,7 +214,6 @@ export function planMutantsForFile(file: {
       });
     }
 
-    // 6, 7, 8a. Binary operators: boundary, equality, logical, nullish coalescing
     if (ts.isBinaryExpression(node)) {
       const opKind = node.operatorToken.kind;
       const left = node.left.getText(sf);
@@ -268,7 +271,6 @@ export function planMutantsForFile(file: {
       }
     }
 
-    // 8b. Prefix `!expr` drop
     if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
       const operand = node.operand.getText(sf);
       addSite({
@@ -282,7 +284,6 @@ export function planMutantsForFile(file: {
       });
     }
 
-    // 8c. Return boolean flip (`return true` <-> `return false`)
     if (ts.isReturnStatement(node) && node.expression) {
       if (node.expression.kind === ts.SyntaxKind.TrueKeyword) {
         addSite({
@@ -307,7 +308,6 @@ export function planMutantsForFile(file: {
       }
     }
 
-    // Do not walk into `new Error(...)` arguments (prevents error-message string noise)
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && /Error$/.test(node.expression.text)) {
       return;
     }
@@ -392,4 +392,94 @@ export async function planMutants(
     );
   }
   return selectMutantBudget(all, options?.maxMutants ?? 0);
+}
+
+interface SpanGroup {
+  start: number;
+  end: number;
+  kind: 'expr' | 'stmt';
+  mutants: MutantSite[];
+}
+
+export function emitSchemataForFile(
+  absPath: string,
+  relPath: string,
+  content: string,
+  mutants: MutantSite[],
+): SchemataFileResult {
+  const s = new MagicString(content);
+  const isTs = TS_EXTS.has(path.extname(absPath).toLowerCase());
+  const gRef = isTs ? '(globalThis as any)' : 'globalThis';
+
+  const groupMap = new Map<string, SpanGroup>();
+  for (const m of mutants) {
+    const key = `${m.kind}:${m.start}:${m.end}`;
+    let group = groupMap.get(key);
+    if (!group) {
+      group = { start: m.start, end: m.end, kind: m.kind, mutants: [] };
+      groupMap.set(key, group);
+    }
+    group.mutants.push(m);
+  }
+
+  const groups = [...groupMap.values()].sort((a, b) => {
+    const lenDiff = b.end - b.start - (a.end - a.start);
+    if (lenDiff !== 0) return lenDiff;
+    if (a.start !== b.start) return a.start - b.start;
+    return a.kind === 'stmt' ? -1 : 1;
+  });
+
+  for (const group of groups) {
+    const hitCalls = group.mutants.map((m) => `__MP_H__(${m.id})`).join(',');
+
+    if (group.kind === 'stmt') {
+      const checks = group.mutants.map((m) => `${gRef}.__MP_M__!==${m.id}`).join('&&');
+      s.appendLeft(group.start, `if((${hitCalls},${checks})){`);
+      s.prependRight(group.end, `}`);
+    } else {
+      const branches = group.mutants
+        .map((m) => `${gRef}.__MP_M__===${m.id}?(${m.mutatedText}):`)
+        .join('');
+      s.appendLeft(group.start, `((${hitCalls}),${branches}(`);
+      s.prependRight(group.end, `))`);
+    }
+  }
+
+  const helper = isTs
+    ? `\nfunction __MP_H__(i: number){if((globalThis as any).__MP_M__===0)(globalThis as any).__MP_HIT__?.(i);}\n`
+    : `\nfunction __MP_H__(i){if(globalThis.__MP_M__===0)globalThis.__MP_HIT__?.(i);}\n`;
+  s.append(helper);
+
+  const map = s.generateMap({
+    source: relPath,
+    file: relPath,
+    includeContent: true,
+    hires: true,
+  });
+
+  return {
+    absPath,
+    relPath,
+    code: s.toString(),
+    map: map.toString(),
+    mutantIds: mutants.map((m) => m.id),
+  };
+}
+
+export async function buildSchemataPlan(mutants: MutantSite[]): Promise<SchemataPlan> {
+  const byAbs = new Map<string, MutantSite[]>();
+  for (const m of mutants) {
+    const list = byAbs.get(m.absPath) ?? [];
+    list.push(m);
+    byAbs.set(m.absPath, list);
+  }
+
+  const filesByAbsPath = new Map<string, SchemataFileResult>();
+  for (const [absPath, fileMutants] of byAbs.entries()) {
+    const content = fs.readFileSync(absPath, 'utf8');
+    const relPath = fileMutants[0].relPath;
+    filesByAbsPath.set(absPath, emitSchemataForFile(absPath, relPath, content, fileMutants));
+  }
+
+  return { mutants, filesByAbsPath };
 }

@@ -5,7 +5,8 @@ import type { DiffMode, DiffSlice, FileDiffSpan } from './types.js';
 
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 const IGNORED_SEGMENTS = new Set(['node_modules', 'dist', 'build', 'coverage', '.git']);
-const TEST_FILE_PATTERN = /(^|\/)(__tests__|tests?)\/.*\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$|\.(test|spec)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const TEST_FILE_PATTERN =
+  /(^|\/)(__tests__|tests?)\/.*\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$|\.(test|spec)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
 
 export function normalizePosix(filePath: string): string {
@@ -72,9 +73,7 @@ export function parseUnifiedDiff(
 
     if (line.startsWith('@@ ')) {
       const match = HUNK_HEADER_RE.exec(line);
-      if (match) {
-        nextNewLine = Number(match[1]);
-      }
+      if (match) nextNewLine = Number(match[1]);
       continue;
     }
     if (line.startsWith('+') && !line.startsWith('+++')) {
@@ -101,11 +100,8 @@ function splitAndSort(
   for (const relPath of [...byPath.keys()].sort()) {
     const span = byPath.get(relPath)!;
     if (span.addedLines.size === 0 && span.removedLines.length === 0) continue;
-    if (span.isTest) {
-      testFiles.push(span);
-    } else {
-      sourceFiles.push(span);
-    }
+    if (span.isTest) testFiles.push(span);
+    else sourceFiles.push(span);
   }
 
   return { mode, baseRef, sourceFiles, testFiles };
@@ -177,7 +173,6 @@ export async function sliceGitDiff(options: {
     return parseUnifiedDiff(rawDiff, cwd, mode, ref);
   }
 
-  // mode === 'working': unstaged + staged vs HEAD, plus untracked code files
   if (hasHeadCommit(cwd)) {
     rawDiff = runGit(cwd, ['diff', 'HEAD', '-U0', '--no-color', '--diff-filter=AM']);
   } else {

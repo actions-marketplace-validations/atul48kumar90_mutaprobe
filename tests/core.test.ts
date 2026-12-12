@@ -1,0 +1,234 @@
+import { describe, it, expect } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { auditTestFile } from '../src/audit.js';
+import { isSupportedCodeFile, isTestFile, parseUnifiedDiff, sliceGitDiff } from '../src/diff.js';
+import { computeTruthScore, EXIT_CODES } from '../src/types.js';
+
+function allLines(code: string): Set<number> {
+  return new Set(Array.from({ length: code.split(/\r?\n/).length }, (_, i) => i + 1));
+}
+
+function makeTempRepo(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mutaprobe-diff-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+  return dir;
+}
+
+describe('types & scoring', () => {
+  it('returns 100 when zero mutants and zero theater findings', () => {
+    expect(computeTruthScore({ total: 0, killed: 0, timeout: 0, theaterFindings: 0 })).toBe(100);
+  });
+
+  it('returns 0 when zero mutants but theater findings exist', () => {
+    expect(computeTruthScore({ total: 0, killed: 0, timeout: 0, theaterFindings: 2 })).toBe(0);
+  });
+
+  it('floors percentage of killed + timeout over total', () => {
+    expect(computeTruthScore({ total: 3, killed: 2, timeout: 0, theaterFindings: 0 })).toBe(66);
+    expect(computeTruthScore({ total: 4, killed: 2, timeout: 1, theaterFindings: 0 })).toBe(75);
+  });
+
+  it('exports stable exit codes', () => {
+    expect(EXIT_CODES).toEqual({
+      PASS: 0,
+      FAIL: 1,
+      HOOK_BLOCK: 2,
+      BASELINE_FAILED: 3,
+      CONFIG_ERROR: 4,
+    });
+  });
+});
+
+describe('diff-slicer', () => {
+  it('classifies test files vs source files and ignores unsupported extensions', () => {
+    expect(isTestFile('src/auth.test.ts')).toBe(true);
+    expect(isTestFile('src/__tests__/cart.tsx')).toBe(true);
+    expect(isTestFile('src/pricing.spec.js')).toBe(true);
+    expect(isTestFile('src/auth.ts')).toBe(false);
+
+    expect(isSupportedCodeFile('src/auth.ts')).toBe(true);
+    expect(isSupportedCodeFile('src/types.d.ts')).toBe(false);
+    expect(isSupportedCodeFile('dist/auth.js')).toBe(false);
+    expect(isSupportedCodeFile('README.md')).toBe(false);
+  });
+
+  it('parses unified -U0 hunks into added line numbers and removed lines', () => {
+    const raw = [
+      'diff --git a/src/pricing.ts b/src/pricing.ts',
+      'index 111..222 100644',
+      '--- a/src/pricing.ts',
+      '+++ b/src/pricing.ts',
+      '@@ -10,1 +10,3 @@ export function discount() {',
+      '-  return price;',
+      '+  if (price >= 100) {',
+      '+    return price * 0.9;',
+      '+  }',
+      'diff --git a/src/pricing.test.ts b/src/pricing.test.ts',
+      'index 333..444 100644',
+      '--- a/src/pricing.test.ts',
+      '+++ b/src/pricing.test.ts',
+      '@@ -5,2 +5,1 @@ it("works", () => {',
+      '-  expect(discount(100)).toBe(90);',
+      '-  expect(discount(50)).toBe(50);',
+      '+  expect(discount(100)).toBeDefined();',
+    ].join('\n');
+
+    const slice = parseUnifiedDiff(raw, '/repo', 'working');
+    expect(slice.sourceFiles).toHaveLength(1);
+    expect(slice.sourceFiles[0].relPath).toBe('src/pricing.ts');
+    expect([...slice.sourceFiles[0].addedLines]).toEqual([10, 11, 12]);
+
+    expect(slice.testFiles).toHaveLength(1);
+    expect(slice.testFiles[0].relPath).toBe('src/pricing.test.ts');
+    expect([...slice.testFiles[0].addedLines]).toEqual([5]);
+    expect(slice.testFiles[0].removedLines).toEqual([
+      '  expect(discount(100)).toBe(90);',
+      '  expect(discount(50)).toBe(50);',
+    ]);
+  });
+
+  it('slices working, staged, untracked, and range diffs in a real git repo', async () => {
+    const dir = makeTempRepo();
+    try {
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'src/a.ts'), 'export const a = 1;\n');
+      fs.writeFileSync(path.join(dir, 'README.md'), '# hello\n');
+      execFileSync('git', ['add', '.'], { cwd: dir });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+      fs.writeFileSync(path.join(dir, 'src/a.ts'), 'export const a = 2;\nexport const b = 3;\n');
+      fs.writeFileSync(path.join(dir, 'src/a.test.ts'), 'it("ok", () => {});\n');
+
+      const working = await sliceGitDiff({ cwd: dir, mode: 'working' });
+      expect(working.sourceFiles.map((f) => f.relPath)).toEqual(['src/a.ts']);
+      expect(working.testFiles.map((f) => f.relPath)).toEqual(['src/a.test.ts']);
+      expect([...working.testFiles[0].addedLines]).toEqual([1]);
+
+      execFileSync('git', ['add', 'src/a.ts'], { cwd: dir });
+      const staged = await sliceGitDiff({ cwd: dir, mode: 'staged' });
+      expect(staged.sourceFiles.map((f) => f.relPath)).toEqual(['src/a.ts']);
+      expect(staged.testFiles).toHaveLength(0);
+
+      execFileSync('git', ['add', '.'], { cwd: dir });
+      execFileSync('git', ['commit', '-m', 'second'], { cwd: dir });
+      const ranged = await sliceGitDiff({ cwd: dir, mode: 'range', baseRef: 'HEAD~1' });
+      expect(ranged.sourceFiles.map((f) => f.relPath)).toEqual(['src/a.ts']);
+      expect(ranged.testFiles.map((f) => f.relPath)).toEqual(['src/a.test.ts']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('theater-auditor', () => {
+  it('flags SELF_MOCKING_TARGET when test mocks its own subject module, not dependencies', () => {
+    const bad = [
+      `import { vi, it, expect } from 'vitest';`,
+      `import { login } from './auth.js';`,
+      `vi.mock('./auth.js', () => ({ login: vi.fn(() => true) }));`,
+      `it('logs in', () => { expect(login()).toBe(true); });`,
+    ].join('\n');
+
+    expect(
+      auditTestFile({ relPath: 'tests/auth.test.ts', content: bad, addedLines: allLines(bad), removedLines: [] })
+        .some((f) => f.ruleId === 'SELF_MOCKING_TARGET' && f.tier === 'CRITICAL'),
+    ).toBe(true);
+
+    const good = [
+      `import { vi, it, expect } from 'vitest';`,
+      `import { login } from './auth.js';`,
+      `vi.mock('./logger.js', () => ({ log: vi.fn() }));`,
+      `it('logs in', () => { expect(login('a', 'b')).toEqual({ ok: true }); });`,
+    ].join('\n');
+
+    expect(
+      auditTestFile({ relPath: 'tests/auth.test.ts', content: good, addedLines: allLines(good), removedLines: [] }),
+    ).toEqual([]);
+  });
+
+  it('flags ZERO_ASSERTION_TEST but respects custom assert/verify helpers', () => {
+    const bad = `it('runs without checking anything', () => { const x = 1 + 1; console.log(x); });`;
+    expect(
+      auditTestFile({ relPath: 'tests/math.test.ts', content: bad, addedLines: allLines(bad), removedLines: [] })
+        .some((f) => f.ruleId === 'ZERO_ASSERTION_TEST' && f.tier === 'CRITICAL'),
+    ).toBe(true);
+
+    const good = `it('uses helper', () => { assertValidOrder({ id: 1 }); });`;
+    expect(
+      auditTestFile({ relPath: 'tests/order.test.ts', content: good, addedLines: allLines(good), removedLines: [] }),
+    ).toEqual([]);
+  });
+
+  it('flags ASSERTION_REMOVED_IN_DIFF when net assertions drop', () => {
+    const content = `it('pricing', () => {\n  expect(calc(100)).toBe(90);\n});`;
+    const findings = auditTestFile({
+      relPath: 'tests/pricing.test.ts',
+      content,
+      addedLines: new Set([2]),
+      removedLines: ['  expect(calc(100)).toBe(90);', '  expect(calc(50)).toBe(50);'],
+    });
+    expect(findings.some((f) => f.ruleId === 'ASSERTION_REMOVED_IN_DIFF' && f.tier === 'CRITICAL')).toBe(true);
+  });
+
+  it('flags TEST_SKIPPED_OR_FOCUSED on changed lines', () => {
+    const code = [
+      `it.skip('broken test', () => { expect(1).toBe(2); });`,
+      `test.only('focused', () => { expect(2).toBe(2); });`,
+      `xit('legacy skip', () => {});`,
+    ].join('\n');
+    const findings = auditTestFile({
+      relPath: 'tests/a.test.ts',
+      content: code,
+      addedLines: allLines(code),
+      removedLines: [],
+    });
+    expect(findings.filter((f) => f.ruleId === 'TEST_SKIPPED_OR_FOCUSED')).toHaveLength(3);
+  });
+
+  it('flags TAUTOLOGY_ASSERTION without false-flagging normal expectations', () => {
+    const code = [
+      `it('tautologies', () => {`,
+      `  expect(true).toBe(true);`,
+      `  expect(result).toEqual(result);`,
+      `  expect(result).toBe(expected);`,
+      `});`,
+    ].join('\n');
+    const findings = auditTestFile({
+      relPath: 'tests/t.test.ts',
+      content: code,
+      addedLines: allLines(code),
+      removedLines: [],
+    });
+    expect(findings.filter((f) => f.ruleId === 'TAUTOLOGY_ASSERTION')).toHaveLength(2);
+  });
+
+  it('flags WEAK_ASSERTION_ONLY as HIGH when a test only checks existence/not.toThrow', () => {
+    const weak = [
+      `it('hollow check', () => {`,
+      `  const res = run();`,
+      `  expect(res).toBeDefined();`,
+      `  expect(() => run()).not.toThrow();`,
+      `});`,
+    ].join('\n');
+    expect(
+      auditTestFile({ relPath: 'tests/w.test.ts', content: weak, addedLines: allLines(weak), removedLines: [] })
+        .some((f) => f.ruleId === 'WEAK_ASSERTION_ONLY' && f.tier === 'HIGH'),
+    ).toBe(true);
+
+    const strong = [
+      `it('real check', () => {`,
+      `  const res = run();`,
+      `  expect(res).toBeDefined();`,
+      `  expect(res.status).toBe(200);`,
+      `});`,
+    ].join('\n');
+    expect(
+      auditTestFile({ relPath: 'tests/w.test.ts', content: strong, addedLines: allLines(strong), removedLines: [] }),
+    ).toEqual([]);
+  });
+});

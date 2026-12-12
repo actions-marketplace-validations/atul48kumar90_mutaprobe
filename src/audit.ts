@@ -90,7 +90,6 @@ export function auditTestFile(file: {
   const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
   const testSubjectStem = normalizeModuleStem(relPath);
 
-  // Collect locally imported relative stems so we know what the test imports
   const importedRelativeStems = new Set<string>();
   for (const stmt of sf.statements) {
     if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
@@ -101,7 +100,6 @@ export function auditTestFile(file: {
     }
   }
 
-  // Rule 3: ASSERTION_REMOVED_IN_DIFF (net assertions dropped)
   if (removedLines.length > 0) {
     let removedAsserts = 0;
     for (const line of removedLines) {
@@ -223,7 +221,6 @@ export function auditTestFile(file: {
       const line = getLine(sf, node.getStart(sf));
       const expr = node.expression;
 
-      // Rule 1: SELF_MOCKING_TARGET (vi.mock / jest.mock)
       if (
         ts.isPropertyAccessExpression(expr) &&
         ts.isIdentifier(expr.expression) &&
@@ -252,7 +249,6 @@ export function auditTestFile(file: {
         }
       }
 
-      // Rule 4: TEST_SKIPPED_OR_FOCUSED
       if (addedLines.has(line)) {
         if (ts.isIdentifier(expr) && SKIP_IDENTIFIERS.has(expr.text)) {
           findings.push({
@@ -283,7 +279,6 @@ export function auditTestFile(file: {
         }
       }
 
-      // Rule 2, 5, 6: Inspect changed it(...) / test(...) blocks
       if (
         ts.isIdentifier(expr) &&
         TEST_BLOCK_NAMES.has(expr.text) &&

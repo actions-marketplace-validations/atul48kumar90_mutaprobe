@@ -1,5 +1,4 @@
-import { runAudit, runCheck } from '../core/orchestrator.js';
-import { formatReport } from '../core/reporter.js';
+import { formatReport, runAudit, runCheck } from './index.js';
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -51,10 +50,7 @@ export async function handleMcpRequest(
   req: JsonRpcRequest,
   cwd: string,
 ): Promise<JsonRpcResponse | null> {
-  // Notifications have no id and expect no response
-  if (req.id === undefined) {
-    return null;
-  }
+  if (req.id === undefined) return null;
 
   if (req.method === 'initialize') {
     return {
@@ -68,17 +64,8 @@ export async function handleMcpRequest(
     };
   }
 
-  if (req.method === 'ping') {
-    return { jsonrpc: '2.0', id: req.id, result: {} };
-  }
-
-  if (req.method === 'tools/list') {
-    return {
-      jsonrpc: '2.0',
-      id: req.id,
-      result: { tools: TOOLS },
-    };
-  }
+  if (req.method === 'ping') return { jsonrpc: '2.0', id: req.id, result: {} };
+  if (req.method === 'tools/list') return { jsonrpc: '2.0', id: req.id, result: { tools: TOOLS } };
 
   if (req.method === 'tools/call') {
     const params = req.params ?? {};
@@ -115,18 +102,10 @@ export async function handleMcpRequest(
       };
     }
 
-    return {
-      jsonrpc: '2.0',
-      id: req.id,
-      error: { code: -32601, message: `Unknown tool: ${name}` },
-    };
+    return { jsonrpc: '2.0', id: req.id, error: { code: -32601, message: `Unknown tool: ${name}` } };
   }
 
-  return {
-    jsonrpc: '2.0',
-    id: req.id,
-    error: { code: -32601, message: `Method not found: ${req.method}` },
-  };
+  return { jsonrpc: '2.0', id: req.id, error: { code: -32601, message: `Method not found: ${req.method}` } };
 }
 
 export function startMcpServer(cwd: string): void {
@@ -159,7 +138,6 @@ export function startMcpServer(cwd: string): void {
 
   process.stdin.on('data', (chunk: Buffer) => {
     buffer = Buffer.concat([buffer, chunk]);
-
     while (buffer.length > 0) {
       const text = buffer.toString('utf8');
       if (text.startsWith('Content-Length:')) {
@@ -172,8 +150,7 @@ export function startMcpServer(cwd: string): void {
           buffer = buffer.subarray(headerEnd + 4);
           continue;
         }
-        const length = Number(match[1]);
-        const totalEnd = headerEnd + 4 + length;
+        const totalEnd = headerEnd + 4 + Number(match[1]);
         if (buffer.length < totalEnd) return;
         const body = buffer.subarray(headerEnd + 4, totalEnd).toString('utf8');
         buffer = buffer.subarray(totalEnd);
