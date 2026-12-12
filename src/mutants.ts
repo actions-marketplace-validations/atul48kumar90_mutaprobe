@@ -75,6 +75,75 @@ function compactPreview(text: string, maxLen = 80): string {
   return flat.length > maxLen ? `${flat.slice(0, maxLen - 1)}…` : flat;
 }
 
+const ENV_GUARD_RE =
+  /\b(typeof\s+(process|window|document|globalThis|self|navigator)\b|process\.(versions|platform|env\.NODE_ENV)\b)/;
+const FAST_PATH_COMMENT_RE =
+  /\/\/.*\b(fast[- ]?path|optimi[sz](e|ation)|perf(ormance)?\s+shortcut|memo(iz|is)(e|ation)|cache\s+hit)\b/i;
+const CACHE_NAME_RE = /(cache|memo|seen|visited|lookup|store|map|table)/i;
+
+function isIgnoredByDirective(lines: string[], lineNumber: number): boolean {
+  const curr = lines[lineNumber - 1] ?? '';
+  const prev = lines[lineNumber - 2] ?? '';
+  if (/\/\/\s*mutaprobe-ignore\b(?!-next-line)|\/\*\s*mutaprobe-ignore\b/.test(curr)) {
+    return true;
+  }
+  if (/\/\/\s*mutaprobe-ignore-next-line\b/.test(prev)) {
+    return true;
+  }
+  return false;
+}
+
+function hasFastPathComment(lines: string[], lineNumber: number): boolean {
+  const curr = lines[lineNumber - 1] ?? '';
+  const prev = lines[lineNumber - 2] ?? '';
+  return FAST_PATH_COMMENT_RE.test(curr) || FAST_PATH_COMMENT_RE.test(prev);
+}
+
+function isEnvFeatureGuard(condText: string): boolean {
+  return ENV_GUARD_RE.test(condText);
+}
+
+function isComparatorIdentityFastPath(
+  cond: ts.Expression,
+  soleExit: ts.ReturnStatement | ts.ThrowStatement | null,
+): boolean {
+  if (!soleExit || !ts.isReturnStatement(soleExit) || !soleExit.expression) return false;
+  if (!ts.isNumericLiteral(soleExit.expression) || soleExit.expression.text !== '0') return false;
+  if (!ts.isBinaryExpression(cond)) return false;
+  const op = cond.operatorToken.kind;
+  return op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken;
+}
+
+function isCacheLookupFastPath(
+  sf: ts.SourceFile,
+  cond: ts.Expression,
+  soleExit: ts.ReturnStatement | ts.ThrowStatement | null,
+): boolean {
+  if (!soleExit || !ts.isReturnStatement(soleExit) || !soleExit.expression) return false;
+  const condText = cond.getText(sf);
+  const retText = soleExit.expression.getText(sf);
+  // e.g. `if (cache.has(key)) return cache.get(key)` or `if (key in cache) return cache[key]`
+  if (
+    ts.isCallExpression(cond) &&
+    ts.isPropertyAccessExpression(cond.expression) &&
+    cond.expression.name.text === 'has' &&
+    CACHE_NAME_RE.test(cond.expression.expression.getText(sf))
+  ) {
+    return true;
+  }
+  if (
+    ts.isBinaryExpression(cond) &&
+    cond.operatorToken.kind === ts.SyntaxKind.InKeyword &&
+    CACHE_NAME_RE.test(cond.right.getText(sf))
+  ) {
+    return true;
+  }
+  if (CACHE_NAME_RE.test(condText) && CACHE_NAME_RE.test(retText)) {
+    return true;
+  }
+  return false;
+}
+
 export function planMutantsForFile(file: {
   absPath: string;
   relPath: string;
@@ -83,6 +152,7 @@ export function planMutantsForFile(file: {
 }): MutantSite[] {
   const { absPath, relPath, content, addedLines } = file;
   const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
+  const contentLines = content.split(/\r?\n/);
   const sites: MutantSite[] = [];
   let nextId = 1;
 
@@ -102,6 +172,7 @@ export function planMutantsForFile(file: {
     const lc = sf.getLineAndCharacterOfPosition(start);
     const line = lc.line + 1;
     if (!addedLines.has(line)) return;
+    if (isIgnoredByDirective(contentLines, line)) return;
     const originalText = content.slice(start, end);
     if (!originalText.trim() || originalText === input.mutatedText) return;
 
@@ -132,6 +203,9 @@ export function planMutantsForFile(file: {
     if (ts.isIfStatement(node)) {
       const cond = node.expression;
       const condText = compactPreview(cond.getText(sf));
+      const ifLine = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      const envGuard = isEnvFeatureGuard(cond.getText(sf));
+      const fastPathAnnotated = hasFastPathComment(contentLines, ifLine);
 
       // Detect single-statement early exit (`if (cond) return ...;` or `if (cond) throw ...;` with no else)
       let soleExitStmt: ts.ReturnStatement | ts.ThrowStatement | null = null;
@@ -146,41 +220,50 @@ export function planMutantsForFile(file: {
         }
       }
 
+      const eqFastPath =
+        isComparatorIdentityFastPath(cond, soleExitStmt) ||
+        isCacheLookupFastPath(sf, cond, soleExitStmt);
+      const guardTier: Severity = envGuard || fastPathAnnotated ? 'HIGH' : 'CRITICAL';
+      const envNote = envGuard ? ' (runtime/env feature guard)' : '';
+
       if (cond.kind !== ts.SyntaxKind.TrueKeyword && cond.kind !== ts.SyntaxKind.FalseKeyword) {
+        // Skip forcing cache-lookup / comparator-identity fast paths to false (equivalent perf-only mutant),
+        // while keeping GUARD_FORCE_TRUE so returning bogus cached/0 values is still caught!
         addSite({
           node: cond,
           operatorId: 'GUARD_FORCE_TRUE',
-          tier: 'CRITICAL',
+          tier: guardTier,
           kind: 'expr',
           mutatedText: 'true',
           isTopLevel,
-          fixHint: `Guard \`if (${condText})\` survived being forced true — add a test where \`${condText}\` is false and assert the branch does NOT run.`,
+          fixHint: `Guard \`if (${condText})\` survived being forced true${envNote} — add a test where \`${condText}\` is false and assert the branch does NOT run.`,
         });
-        // Skip redundant GUARD_FORCE_FALSE when the if-body is solely an early return/throw
-        // (EARLY_RETURN_DROP / THROW_DROP covers the exact same skipped-exit behavior and detects NO_COVERAGE in 0ms)
-        if (!soleExitStmt) {
+        if (!soleExitStmt && !eqFastPath) {
           addSite({
             node: cond,
             operatorId: 'GUARD_FORCE_FALSE',
-            tier: 'CRITICAL',
+            tier: guardTier,
             kind: 'expr',
             mutatedText: 'false',
             isTopLevel,
-            fixHint: `Guard \`if (${condText})\` survived being forced false — add a test where \`${condText}\` is true and assert the guarded behavior runs.`,
+            fixHint: `Guard \`if (${condText})\` survived being forced false${envNote} — add a test where \`${condText}\` is true and assert the guarded behavior runs.`,
           });
         }
       }
 
-      if (soleExitStmt && ts.isReturnStatement(soleExitStmt)) {
+      if (soleExitStmt && ts.isReturnStatement(soleExitStmt) && !eqFastPath) {
         const retText = compactPreview(soleExitStmt.getText(sf));
+        const fastPathNote = fastPathAnnotated
+          ? ' (annotated fast-path — verify if equivalent or add `// mutaprobe-ignore-next-line`)'
+          : '';
         addSite({
           node: soleExitStmt,
           operatorId: 'EARLY_RETURN_DROP',
-          tier: 'CRITICAL',
+          tier: guardTier,
           kind: 'stmt',
           mutatedText: '{}',
           isTopLevel,
-          fixHint: `Early exit \`${retText}\` survived removal — add a test triggering this early return and assert the returned value and skipped side effects.`,
+          fixHint: `Early exit \`${retText}\` survived removal${fastPathNote} — add a test triggering this early return and assert the returned value and skipped side effects.`,
         });
       }
     }

@@ -232,4 +232,64 @@ describe('mutant-planner & schemata-emitter', () => {
     delete (globalThis as any).__MP_LIM__;
     delete (globalThis as any).__MP_C__;
   });
+
+  it('filters equivalent fast-paths, downgrades env/annotated fast-path guards, respects mutaprobe-ignore, and keeps real auth guards CRITICAL', () => {
+    const code = [
+      `export function cmp(a: number, b: number) {`,
+      `  if (a === b) return 0;`,
+      `  return a < b ? -1 : 1;`,
+      `}`,
+      `export function memo(cache: Map<string, number>, key: string) {`,
+      `  if (cache.has(key)) return cache.get(key);`,
+      `  return key.length;`,
+      `}`,
+      `export function envCheck() {`,
+      `  if (typeof process !== 'undefined' && process.versions.pnp) {`,
+      `    return 'pnp';`,
+      `  }`,
+      `  return 'node';`,
+      `}`,
+      `export function parse(v: string) {`,
+      `  // fast-path for simple quoted strings`,
+      `  if (v[0] === '"') return v.slice(1, -1);`,
+      `  // mutaprobe-ignore-next-line intentional fallback`,
+      `  if (v.length <= 9) return v;`,
+      `  return JSON.parse(v);`,
+      `}`,
+      `export function guardAuth(user: { isAdmin: boolean }) {`,
+      `  if (!user.isAdmin) throw new Error('Forbidden');`,
+      `}`,
+    ].join('\n');
+
+    const mutants = planMutantsForFile({
+      absPath: '/repo/src/equiv.ts',
+      relPath: 'src/equiv.ts',
+      content: code,
+      addedLines: allLines(code),
+    });
+
+    // 1. Comparator `if (a === b) return 0` skips EARLY_RETURN_DROP
+    expect(mutants.filter((m) => m.line === 2 && m.operatorId === 'EARLY_RETURN_DROP')).toHaveLength(0);
+
+    // 2. Cache lookup `if (cache.has(key)) return cache.get(key)` skips EARLY_RETURN_DROP
+    expect(mutants.filter((m) => m.line === 6 && m.operatorId === 'EARLY_RETURN_DROP')).toHaveLength(0);
+
+    // 3. Env feature guard downgraded from CRITICAL -> HIGH
+    const envGuards = mutants.filter((m) => m.line === 10 || m.line === 11);
+    expect(envGuards.length).toBeGreaterThan(0);
+    expect(envGuards.every((m) => m.tier === 'HIGH')).toBe(true);
+
+    // 4. `// fast-path` annotated shortcut downgraded from CRITICAL -> HIGH
+    const fastPathMutants = mutants.filter((m) => m.line === 17);
+    expect(fastPathMutants.length).toBeGreaterThan(0);
+    expect(fastPathMutants.every((m) => m.tier === 'HIGH')).toBe(true);
+
+    // 5. `// mutaprobe-ignore-next-line` skips line 19 completely
+    expect(mutants.filter((m) => m.line === 19)).toHaveLength(0);
+
+    // 6. Real auth guard MUST remain CRITICAL!
+    const authMutants = mutants.filter((m) => m.line === 23);
+    expect(authMutants.length).toBeGreaterThan(0);
+    expect(authMutants.every((m) => m.tier === 'CRITICAL')).toBe(true);
+  });
 });

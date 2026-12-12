@@ -135,7 +135,7 @@ Posts and updates a single sticky `<!-- mutaprobe-report -->` PR comment with **
 - `MOCK_ONLY_ASSERTION` (`HIGH`) — test only checks `toHaveBeenCalled*` without asserting return values or state
 
 ### 8 High-Signal Mutant Operators (Vitest Warm Schemata)
-Auto-prunes types, imports, comments, `console.*`/`logger.*`, and `new Error(...)` message strings so every survivor is real:
+Auto-prunes types, imports, comments, `console.*`/`logger.*`, `new Error(...)` message strings, and equivalent fast-paths (`if (a === b) return 0;`, `cache.has(k)` cache hits), and auto-downgrades runtime/env feature guards (`typeof process`, `typeof window`, `process.versions.*`) and `// fast-path` annotated shortcuts from `CRITICAL` to `HIGH`. Use `// mutaprobe-ignore` or `// mutaprobe-ignore-next-line` for any custom equivalent fast-path:
 - **`CRITICAL` (blocks by default)**: `GUARD_FORCE_TRUE/FALSE`, `EARLY_RETURN_DROP`, `THROW_DROP`, `AWAIT_DROP`, `CATCH_SWALLOW`
 - **`HIGH` (warns by default; blocks with `--strict`)**: `BOUNDARY_SHIFT` (`<`↔`<=`, `>`↔`>=`), `EQUALITY_FLIP` (`===`↔`!==`), `LOGICAL_OR_RETURN_FLIP` (`&&`↔`||`, `!x`, `??`, `return true`↔`false`)
 

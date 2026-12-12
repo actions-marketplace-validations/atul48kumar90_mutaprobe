@@ -22,6 +22,7 @@ A green test suite only proves code executed — not that your tests notice when
 2. **Fix every `CRITICAL` finding before finishing**:
    - **Test-Theater findings** (`SELF_MOCKING_TARGET`, `ZERO_ASSERTION_TEST`, `ASSERTION_REMOVED_IN_DIFF`, `TEST_SKIPPED_OR_FOCUSED`, `TAUTOLOGY_ASSERTION`): remove self-mocks, restore deleted assertions, and assert concrete outputs or side effects.
    - **Surviving / Uncovered mutants**: read the exact `file:line`, mutation (`original → mutated`), and `fix` hint, then add a targeted behavioral test that fails when the mutation is active and passes on the real code.
+   - **Equivalent mutants**: if a surviving mutant is genuinely behaviorally equivalent (e.g., an optimization fast-path whose fallback computes the exact same output), do **not** write brittle implementation-coupled tests — document why and mark the line with `// mutaprobe-ignore-next-line <reason>`.
    - Do **not** weaken assertions or skip tests to silence a check.
 
 3. **Re-run `npx mutaprobe check`** and confirm `verdict=PASS` before reporting done.
