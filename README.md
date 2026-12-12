@@ -123,6 +123,13 @@ Installs `.agents/skills/mutaprobe/SKILL.md` so Claude Code, Cursor, and Codex k
 ```bash
 npx mutaprobe init --gha
 ```
+Or reference the action directly in `.github/workflows/mutaprobe.yml` (with `pull-requests: write` permission for sticky PR comments):
+```yaml
+- uses: atul48kumar90/mutaprobe@v0.1.0
+  with:
+    strict: 'false'
+    comment: 'true'
+```
 Posts and updates a single sticky `<!-- mutaprobe-report -->` PR comment with **Test Truth Score**, **Test-Theater Findings**, and **Surviving / Uncovered Mutants**, failing CI on `CRITICAL` findings.
 
 ---

@@ -1,5 +1,8 @@
 name: 'mutaprobe'
 description: 'Sub-second diff-scoped Mutant Schemata & AI test-theater gate for Vitest and TS/JS PRs'
+branding:
+  icon: 'shield'
+  color: 'orange'
 inputs:
   base-ref:
     description: 'Git base ref to diff against (defaults to PR base branch)'
@@ -42,11 +45,12 @@ runs:
           ARGS+=(--strict)
         fi
         set +e
-        npx --yes mutaprobe "${ARGS[@]}" > mutaprobe-report.md
+        REPORT_PATH="${RUNNER_TEMP:-/tmp}/mutaprobe-report.md"
+        npx --yes mutaprobe@0.1.0 "${ARGS[@]}" > "$REPORT_PATH"
         CODE=$?
         set -e
         echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
-        cat mutaprobe-report.md
+        cat "$REPORT_PATH"
 
     - name: Post sticky PR report
       if: inputs.comment == 'true' && github.event_name == 'pull_request'
@@ -54,7 +58,9 @@ runs:
       with:
         script: |
           const fs = require('fs');
-          const body = fs.readFileSync('mutaprobe-report.md', 'utf8');
+          const path = require('path');
+          const reportPath = path.join(process.env.RUNNER_TEMP || '/tmp', 'mutaprobe-report.md');
+          const body = fs.readFileSync(reportPath, 'utf8');
           const { data: comments } = await github.rest.issues.listComments({
             owner: context.repo.owner,
             repo: context.repo.repo,
