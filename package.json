@@ -2,6 +2,28 @@
   "name": "mutaprobe",
   "version": "0.1.0",
   "description": "Sub-second diff-scoped Mutant Schemata & AI test-theater detector for Vitest and TS/JS coding agents",
+  "keywords": [
+    "mutation-testing",
+    "vitest",
+    "ai-coding",
+    "claude-code",
+    "cursor",
+    "codex",
+    "antigravity",
+    "copilot",
+    "mcp",
+    "test-quality",
+    "typescript",
+    "ast"
+  ],
+  "homepage": "https://github.com/atul48kumar90/mutaprobe#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/atul48kumar90/mutaprobe.git"
+  },
+  "bugs": {
+    "url": "https://github.com/atul48kumar90/mutaprobe/issues"
+  },
   "license": "MIT",
   "type": "module",
   "engines": {
