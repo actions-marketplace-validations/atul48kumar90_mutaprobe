@@ -22,6 +22,31 @@ Measured locally on `fixtures/vitest-app` (24 mutants across `pricing.ts` and `a
 
 **5.5× faster** even on a 4-file repo — and the speedup grows with repository size because `mutaprobe` never copies files or cold-boots Vitest per mutant.
 
+### Real-World OSS Validation (Vitest 1.6 – 5.1)
+
+Tested across 20+ open-source repositories spanning Vitest 1–5, React/jsdom, Vite macro plugins, AST parsers, and `node:test`:
+
+| Repository | Ecosystem / Vitest | Result | Time |
+|---|---|---|---:|
+| `unjs/defu` | TS · Vitest 4.1 | 21/25 killed (84%) — caught untested `__proto__` guard | 1.8 s |
+| `unjs/ufo` | TS · Vitest 4.x | 18/19 killed (94%) | 2.5 s |
+| `unjs/pathe` | TS · Vitest 4.1 | 22/25 killed (88%) | 4.6 s |
+| `unjs/scule` | TS · Vitest 1.6 (auto-fallback) | 22/25 killed (88%) | 2.1 s |
+| `unjs/destr` | TS · Vitest 3.2 | 22/25 killed (88%) | 2.1 s |
+| `unjs/cookie-es` | TS · Vitest 4.x | 20/20 killed (100%) | 1.8 s |
+| `unjs/knitwork` | TS · Vitest 4.x | 11/11 killed (100%) | 1.1 s |
+| `unjs/ohash` | TS · Vitest 4.x | 12/20 killed (60%) | 1.8 s |
+| `unjs/radix3` | TS · 1.2 MB router suite | 15/15 killed (100%) | 44.6 s |
+| `antfu/utils` | TS · Vitest 4.x | 9/15 killed (60%) | 1.3 s |
+| `antfu/local-pkg` | TS · `unplugin-quansync` macro plugin | 1/15 killed (10 survived, 4 uncovered) | 4.9 s |
+| `pmndrs/zustand` | React + jsdom · Vitest 5.1 + aliases | 10/15 killed (66%) | 7.1 s |
+| `unjs/mlly` | TS · ESM analyzer | 12/15 killed (80%) | 1.8 s |
+| `unjs/confbox` | TS · YAML parser | 3/3 killed (100%) | 0.6 s |
+| `unjs/unctx` | TS · Oxc transform | 9/15 killed (60%) | 1.8 s |
+| `unjs/hookable` | TS · Hook engine | 12/15 killed (80%) | 3.0 s |
+| `unjs/consola` | TS · Logger | 0/15 killed (13 uncovered) | 2.3 s |
+| `SuperchupuDev/tinyglobby` | `node:test` (`mutaprobe audit`) | 0 theater findings | 13 ms |
+
 ---
 
 ## Quickstart
