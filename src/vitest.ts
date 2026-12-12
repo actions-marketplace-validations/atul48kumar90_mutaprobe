@@ -62,11 +62,17 @@ function resolveSetupFilePath(): string {
 async function loadVitestNode(cwd: string): Promise<typeof import('vitest/node')> {
   try {
     const req = createRequire(path.join(cwd, 'package.json'));
-    const resolved = req.resolve('vitest/node');
-    return (await import(pathToFileURL(resolved).href)) as typeof import('vitest/node');
+    const pkgPath = req.resolve('vitest/package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    const major = Number((pkg.version ?? '0').split('.')[0]);
+    if (major >= 3) {
+      const resolved = req.resolve('vitest/node');
+      return (await import(pathToFileURL(resolved).href)) as typeof import('vitest/node');
+    }
   } catch {
-    return await import('vitest/node');
+    // Fall back to mutaprobe's bundled Vitest 3+ runtime
   }
+  return await import('vitest/node');
 }
 
 function escapeRegExp(str: string): string {

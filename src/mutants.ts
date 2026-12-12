@@ -70,6 +70,11 @@ function isPrunedNode(node: ts.Node): boolean {
   return ts.isCallExpression(node) && isLoggerCall(node);
 }
 
+function compactPreview(text: string, maxLen = 80): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > maxLen ? `${flat.slice(0, maxLen - 1)}…` : flat;
+}
+
 export function planMutantsForFile(file: {
   absPath: string;
   relPath: string;
@@ -126,7 +131,7 @@ export function planMutantsForFile(file: {
 
     if (ts.isIfStatement(node)) {
       const cond = node.expression;
-      const condText = cond.getText(sf);
+      const condText = compactPreview(cond.getText(sf));
       if (cond.kind !== ts.SyntaxKind.TrueKeyword && cond.kind !== ts.SyntaxKind.FalseKeyword) {
         addSite({
           node: cond,
@@ -160,6 +165,7 @@ export function planMutantsForFile(file: {
           earlyReturn = node.thenStatement.statements[0];
         }
         if (earlyReturn) {
+          const retText = compactPreview(earlyReturn.getText(sf));
           addSite({
             node: earlyReturn,
             operatorId: 'EARLY_RETURN_DROP',
@@ -167,7 +173,7 @@ export function planMutantsForFile(file: {
             kind: 'stmt',
             mutatedText: '{}',
             isTopLevel,
-            fixHint: `Early exit \`${earlyReturn.getText(sf)}\` survived removal — add a test triggering this early return and assert the returned value and skipped side effects.`,
+            fixHint: `Early exit \`${retText}\` survived removal — add a test triggering this early return and assert the returned value and skipped side effects.`,
           });
         }
       }
@@ -181,7 +187,7 @@ export function planMutantsForFile(file: {
         kind: 'stmt',
         mutatedText: '{}',
         isTopLevel,
-        fixHint: `Error \`${node.getText(sf)}\` survived removal — add a test triggering the failure path and assert it throws/rejects.`,
+        fixHint: `Error \`${compactPreview(node.getText(sf))}\` survived removal — add a test triggering the failure path and assert it throws/rejects.`,
       });
     }
 
@@ -194,7 +200,7 @@ export function planMutantsForFile(file: {
         kind: 'expr',
         mutatedText: inner,
         isTopLevel,
-        fixHint: `Dropping \`await\` on \`${inner}\` went unnoticed — assert on the resolved value or post-await state.`,
+        fixHint: `Dropping \`await\` on \`${compactPreview(inner)}\` went unnoticed — assert on the resolved value or post-await state.`,
       });
     }
 

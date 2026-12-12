@@ -183,7 +183,26 @@ export async function runCheck(
   const outcomes: MutantOutcome[] = [];
 
   try {
-    const baseline = await adapter.runBaseline(plan, { cwd: options.cwd });
+    let baseline;
+    try {
+      baseline = await adapter.runBaseline(plan, { cwd: options.cwd });
+    } catch (err) {
+      return {
+        verdict: 'CONFIG_ERROR',
+        exitCode: EXIT_CODES.CONFIG_ERROR,
+        truthScore: 0,
+        mode: slice.mode,
+        baseRef: slice.baseRef,
+        filesScanned,
+        mutantsGenerated: mutants.length,
+        mutantsTested: 0,
+        elapsedMs: Math.round(performance.now() - startMs),
+        theaterFindings,
+        outcomes: [],
+        summary: emptySummary(),
+        errorMessage: `Vitest runner failed to start (${err instanceof Error ? err.message : String(err)}). Use "mutaprobe audit" for non-Vitest repos.`,
+      };
+    }
     if (!baseline.ok) {
       return {
         verdict: 'BASELINE_FAILED',
@@ -311,10 +330,12 @@ export function formatReport(report: CheckReport, format: ReportFormat): string 
   if (gaps.length > 0) {
     lines.push('', 'Surviving / Uncovered Mutants:');
     for (const g of gaps) {
+      const orig = g.mutant.originalText.replace(/\s+/g, ' ').trim();
+      const mut = g.mutant.mutatedText.replace(/\s+/g, ' ').trim();
       lines.push(
         `  [${g.mutant.tier}] ${g.status}  ${g.mutant.relPath}:${g.mutant.line}  (${g.mutant.operatorId})`,
-        `    - ${g.mutant.originalText}`,
-        `    + ${g.mutant.mutatedText}`,
+        `    - ${orig}`,
+        `    + ${mut}`,
         `    fix: ${g.mutant.fixHint}`,
       );
     }
