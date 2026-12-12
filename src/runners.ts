@@ -116,7 +116,7 @@ export async function detectNodeTest(
   pkg: Record<string, any> | null = readPkg(cwd),
   samples?: string[],
 ): Promise<boolean> {
-  if (pkg?.scripts?.test && /\bnode\b[^|&;]*--test\b/.test(String(pkg.scripts.test))) return true;
+  if (pkg?.scripts?.test && /\b(node\b[^|&;]*--test|borp)\b/.test(String(pkg.scripts.test))) return true;
   return (samples ?? readSampleTestContents(cwd)).some((c) => /['"]node:test['"]/.test(c));
 }
 
@@ -133,7 +133,7 @@ export async function detectRunner(cwd: string): Promise<RunnerName | null> {
   if (fs.existsSync(path.join(cwd, 'bunfig.toml')) || /\bbun\s+test\b/.test(String(pkg?.scripts?.test ?? ''))) {
     return 'bun';
   }
-  if (/\bnode\b[^|&;]*--test\b/.test(String(pkg?.scripts?.test ?? ''))) {
+  if (/\b(node\b[^|&;]*--test|borp)\b/.test(String(pkg?.scripts?.test ?? ''))) {
     return 'node';
   }
   // Only walk test files once if config files & package.json did not identify the runner
@@ -543,8 +543,14 @@ export class JestAdapter extends SubprocessSchemataAdapter {
   }
 
   private resolveJestBin(cwd: string): string {
-    const localBin = path.join(cwd, 'node_modules', '.bin', 'jest');
-    if (fs.existsSync(localBin)) return localBin;
+    let dir = path.resolve(cwd);
+    while (true) {
+      const localBin = path.join(dir, 'node_modules', '.bin', 'jest');
+      if (fs.existsSync(localBin)) return localBin;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
     try {
       const req = createRequire(path.join(cwd, 'package.json'));
       return req.resolve('jest/bin/jest');
@@ -629,12 +635,14 @@ module.exports = {
     // Schemata source code is identical for baseline and all mutant runs (selection happens via env var),
     // so caching transpiled modules inside tmpDir/jest-cache eliminates redundant ts.transpileModule work!
     const mergeBody = `const prevSetup = Array.isArray(base.setupFilesAfterEnv) ? base.setupFilesAfterEnv : [];
+  const prevMapper = base.moduleNameMapper && typeof base.moduleNameMapper === 'object' ? base.moduleNameMapper : {};
   return {
     ...base,
     rootDir: ${JSON.stringify(cwd)},
     cache: true,
     cacheDirectory: ${JSON.stringify(jestCacheDir)},
     watchman: false,
+    moduleNameMapper: { ...prevMapper, '^(\\\\.{1,2}/.*)\\\\.js$': '$1' },
     setupFilesAfterEnv: [...prevSetup, ${JSON.stringify(setupPath)}],
     transform: { '^.+\\\\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$': ${JSON.stringify(transformerPath)} },
   };`;
@@ -651,7 +659,6 @@ module.exports = {
       '--config',
       this.wrapperConfigPath,
       '--runInBand',
-      '--watchman=false',
       '--silent',
       '--passWithNoTests',
       '--runTestsByPath',
@@ -682,7 +689,6 @@ module.exports = {
       '--config',
       this.wrapperConfigPath,
       '--runInBand',
-      '--watchman=false',
       '--silent',
       '--passWithNoTests',
       '--bail',

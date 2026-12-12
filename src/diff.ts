@@ -18,7 +18,7 @@ const IGNORED_SEGMENTS = new Set([
   '.tox',
 ]);
 const JS_TEST_FILE_PATTERN =
-  /(^|\/)(__tests__|tests?)\/.*\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$|\.(test|spec|e2e|integration)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+  /(^|\/)(__tests__|tests?)\/.*\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$|\.(test|spec|test-d|spec-d|tst|e2e|integration)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const PY_TEST_FILE_PATTERN = /(^|\/)(test_[^/]+\.py|[^/]+_test\.py)$/;
 const PY_NON_TEST_BASENAMES = new Set(['__init__.py', 'conftest.py', 'setup.py']);
 const HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;

@@ -172,8 +172,14 @@ function makeTestKey(file: string, name: string): string {
 }
 
 function findLocalVitestBin(cwd: string): string | null {
-  const localBin = path.join(cwd, 'node_modules', '.bin', 'vitest');
-  return fs.existsSync(localBin) ? localBin : null;
+  let dir = path.resolve(cwd);
+  while (true) {
+    const localBin = path.join(dir, 'node_modules', '.bin', 'vitest');
+    if (fs.existsSync(localBin)) return localBin;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
 }
 
 function detectLegacyVitestHints(cwd: string): { environment?: string; globals?: boolean } {
@@ -212,7 +218,13 @@ export class VitestAdapter implements RunnerAdapter {
 
   private ensureSetupTmpDir(): string {
     if (!this.setupTmpDir) {
-      this.setupTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mutaprobe-vitest-'));
+      let tmpBase = os.tmpdir();
+      try {
+        tmpBase = fs.realpathSync(tmpBase);
+      } catch {
+        // keep os.tmpdir()
+      }
+      this.setupTmpDir = fs.mkdtempSync(path.join(tmpBase, 'mutaprobe-vitest-'));
       try {
         fs.chmodSync(this.setupTmpDir, 0o700);
       } catch {
@@ -407,9 +419,15 @@ export default {
       maxWorkers: 1,
       related: [...filesByAbs.keys()],
     };
+    let realCwd = cwd;
+    try {
+      realCwd = fs.realpathSync(cwd);
+    } catch {
+      // ignore
+    }
     const viteOverrides = {
       plugins: [prePlugin],
-      server: { fs: { allow: [cwd, path.dirname(setupFile)] } },
+      server: { fs: { allow: [cwd, realCwd, path.dirname(setupFile)] } },
     };
 
     let vitest: Vitest;

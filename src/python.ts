@@ -900,7 +900,10 @@ if engine == "pytest":
 else:
     import unittest
     loader = unittest.TestLoader()
-    suite = loader.discover(start_dir=os.path.dirname(os.path.abspath(test_file)), pattern=os.path.basename(test_file))
+    test_abs = os.path.abspath(test_file)
+    test_dir = os.path.dirname(test_abs)
+    top_dir = _cwd if os.path.exists(os.path.join(test_dir, "__init__.py")) else test_dir
+    suite = loader.discover(start_dir=test_dir, pattern=os.path.basename(test_abs), top_level_dir=top_dir)
     if suite.countTestCases() > 0:
         runner = unittest.TextTestRunner(verbosity=0, failfast=bail)
         res = runner.run(suite)

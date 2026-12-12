@@ -640,7 +640,25 @@ describe('v0.3.0 CLI & MCP New Options', () => {
       '{"version":"1","entries":{"__proto__":{"status":"KILLED","ts":1},"bad":{"status":"SURVIVED","ts":1},"ok":{"status":"KILLED","ts":123}}}',
     );
     const cache = new MutantCache(dir);
+    const dummyMutant = {
+      id: 1,
+      operatorId: 'THROW_DROP' as const,
+      tier: 'CRITICAL' as const,
+      kind: 'stmt' as const,
+      absPath: path.join(dir, 'a.ts'),
+      relPath: 'a.ts',
+      line: 1,
+      column: 1,
+      start: 0,
+      end: 1,
+      originalText: 'throw e;',
+      mutatedText: '{}',
+      isTopLevel: false,
+      fixHint: 'test',
+    };
     expect(({} as any).status).toBeUndefined();
-    expect(cache).toBeDefined();
+    expect(cache.get('__proto__', dummyMutant, [])).toBeNull();
+    expect(cache.get('bad', dummyMutant, [])).toBeNull();
+    expect(cache.get('ok', dummyMutant, [])?.status).toBe('KILLED');
   });
 });
