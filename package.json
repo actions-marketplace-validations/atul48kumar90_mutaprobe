@@ -1,10 +1,13 @@
 {
   "name": "mutaprobe",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Sub-second diff-scoped Mutant Schemata & AI test-theater detector for Vitest, Node, Bun, Jest, and TS/JS coding agents",
   "keywords": [
     "mutation-testing",
     "vitest",
+    "node-test",
+    "bun",
+    "jest",
     "ai-coding",
     "claude-code",
     "cursor",

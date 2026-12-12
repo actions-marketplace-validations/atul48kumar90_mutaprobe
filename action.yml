@@ -51,7 +51,7 @@ runs:
         fi
         set +e
         REPORT_PATH="${RUNNER_TEMP:-/tmp}/mutaprobe-report.md"
-        npx --yes mutaprobe@0.2.0 "${ARGS[@]}" > "$REPORT_PATH"
+        npx --yes mutaprobe@0.2.1 "${ARGS[@]}" > "$REPORT_PATH"
         CODE=$?
         set -e
         echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
