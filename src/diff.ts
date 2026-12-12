@@ -168,8 +168,11 @@ export async function sliceGitDiff(options: {
   }
 
   if (mode === 'range') {
-    const ref = baseRef ?? 'origin/main';
-    rawDiff = runGit(cwd, ['diff', '-U0', '--no-color', '--diff-filter=AM', `${ref}...HEAD`]);
+    const ref = (baseRef ?? 'origin/main').trim();
+    if (!ref || ref.startsWith('-') || /[\0\r\n]/.test(ref)) {
+      throw new Error(`Invalid git base ref "${ref}".`);
+    }
+    rawDiff = runGit(cwd, ['diff', '-U0', '--no-color', '--diff-filter=AM', `${ref}...HEAD`, '--']);
     return parseUnifiedDiff(rawDiff, cwd, mode, ref);
   }
 

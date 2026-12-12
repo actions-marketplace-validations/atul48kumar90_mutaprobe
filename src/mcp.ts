@@ -108,6 +108,8 @@ export async function handleMcpRequest(
   return { jsonrpc: '2.0', id: req.id, error: { code: -32601, message: `Method not found: ${req.method}` } };
 }
 
+const MAX_MCP_BYTES = 10 * 1024 * 1024;
+
 export function startMcpServer(cwd: string): void {
   let buffer = Buffer.alloc(0);
   let useContentLength = false;
@@ -137,6 +139,11 @@ export function startMcpServer(cwd: string): void {
   }
 
   process.stdin.on('data', (chunk: Buffer) => {
+    if (buffer.length + chunk.length > MAX_MCP_BYTES) {
+      buffer = Buffer.alloc(0);
+      writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Message exceeds 10MB limit' } });
+      return;
+    }
     buffer = Buffer.concat([buffer, chunk]);
     while (buffer.length > 0) {
       const text = buffer.toString('utf8');
@@ -150,7 +157,13 @@ export function startMcpServer(cwd: string): void {
           buffer = buffer.subarray(headerEnd + 4);
           continue;
         }
-        const totalEnd = headerEnd + 4 + Number(match[1]);
+        const length = Number(match[1]);
+        if (!Number.isSafeInteger(length) || length < 0 || length > MAX_MCP_BYTES) {
+          buffer = Buffer.alloc(0);
+          writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Content-Length' } });
+          return;
+        }
+        const totalEnd = headerEnd + 4 + length;
         if (buffer.length < totalEnd) return;
         const body = buffer.subarray(headerEnd + 4, totalEnd).toString('utf8');
         buffer = buffer.subarray(totalEnd);

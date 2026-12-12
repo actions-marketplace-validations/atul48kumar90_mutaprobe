@@ -135,6 +135,7 @@ export class VitestAdapter implements RunnerAdapter {
       watch: false,
       bail: 0,
       coverage: { enabled: false },
+      typecheck: { enabled: false },
       reporters: [noopReporter as any],
       silent: true,
       onConsoleLog: () => false,

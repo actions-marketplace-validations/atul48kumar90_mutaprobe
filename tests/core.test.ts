@@ -110,6 +110,12 @@ describe('diff-slicer', () => {
     expect(slice.sourceFiles.map((f) => f.relPath)).toEqual(['src/live.ts']);
   });
 
+  it('rejects dash-prefixed git baseRef values to prevent git argument injection', async () => {
+    await expect(
+      sliceGitDiff({ cwd: process.cwd(), mode: 'range', baseRef: '--output=/tmp/pwn' }),
+    ).rejects.toThrow(/Invalid git base ref/);
+  });
+
   it('slices working, staged, untracked, and range diffs in a real git repo', async () => {
     const dir = makeTempRepo();
     try {
@@ -179,6 +185,19 @@ describe('theater-auditor', () => {
     const good = `it('uses helper', () => { assertValidOrder({ id: 1 }); });`;
     expect(
       auditTestFile({ relPath: 'tests/order.test.ts', content: good, addedLines: allLines(good), removedLines: [] }),
+    ).toEqual([]);
+
+    const nodeAssert = [
+      `import { equal, ok } from 'node:assert';`,
+      `test('uses named node:assert imports', () => { equal(1 + 1, 2); ok(true); });`,
+    ].join('\n');
+    expect(
+      auditTestFile({
+        relPath: 'tests/nanoid.test.ts',
+        content: nodeAssert,
+        addedLines: allLines(nodeAssert),
+        removedLines: [],
+      }),
     ).toEqual([]);
   });
 

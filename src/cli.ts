@@ -41,8 +41,10 @@ jobs:
       - name: Run mutaprobe diff verification
         id: mutaprobe
         continue-on-error: true
+        env:
+          GITHUB_BASE_REF: \${{ github.base_ref }}
         run: |
-          npx mutaprobe check --base "origin/\${{ github.base_ref }}" --max-mutants 0 --format markdown > mutaprobe-report.md
+          npx mutaprobe check --base "origin/\$GITHUB_BASE_REF" --max-mutants 0 --format markdown > mutaprobe-report.md
           echo "exit_code=\$?" >> "\$GITHUB_OUTPUT"
       - name: Post sticky PR report
         uses: actions/github-script@v7
@@ -73,7 +75,9 @@ jobs:
             }
       - name: Gate PR on critical test gaps
         if: steps.mutaprobe.outputs.exit_code != '0'
-        run: exit \${{ steps.mutaprobe.outputs.exit_code }}
+        env:
+          MUTAPROBE_EXIT_CODE: \${{ steps.mutaprobe.outputs.exit_code }}
+        run: exit "\$MUTAPROBE_EXIT_CODE"
 `;
 
 export interface InitOptions {

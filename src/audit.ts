@@ -101,11 +101,22 @@ export function auditTestFile(file: {
   const testSubjectStem = normalizeModuleStem(relPath);
 
   const importedRelativeStems = new Set<string>();
+  const importedAssertNames = new Set<string>();
   for (const stmt of sf.statements) {
     if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
       const spec = stmt.moduleSpecifier.text;
       if (spec.startsWith('.')) {
         importedRelativeStems.add(normalizeModuleStem(spec));
+      } else if (/^(node:)?assert(\/strict)?$/.test(spec) || spec === 'uvu/assert') {
+        const bindings = stmt.importClause?.namedBindings;
+        if (bindings && ts.isNamedImports(bindings)) {
+          for (const el of bindings.elements) {
+            importedAssertNames.add(el.name.text);
+          }
+        }
+        if (stmt.importClause?.name) {
+          importedAssertNames.add(stmt.importClause.name.text);
+        }
       }
     }
   }
@@ -213,7 +224,12 @@ export function auditTestFile(file: {
 
         const expr = node.expression;
         if (ts.isIdentifier(expr)) {
-          if (expr.text === 'expect' || expr.text === 'assert' || expr.text === 'expectTypeOf') {
+          if (
+            expr.text === 'expect' ||
+            expr.text === 'assert' ||
+            expr.text === 'expectTypeOf' ||
+            importedAssertNames.has(expr.text)
+          ) {
             assertCount += 1;
           } else if (HELPER_ASSERT_RE.test(expr.text)) {
             assertCount += 1;
@@ -221,7 +237,8 @@ export function auditTestFile(file: {
           }
         } else if (ts.isPropertyAccessExpression(expr)) {
           if (
-            (ts.isIdentifier(expr.expression) && expr.expression.text === 'assert') ||
+            (ts.isIdentifier(expr.expression) &&
+              (expr.expression.text === 'assert' || importedAssertNames.has(expr.expression.text))) ||
             expr.name.text === 'should'
           ) {
             assertCount += 1;

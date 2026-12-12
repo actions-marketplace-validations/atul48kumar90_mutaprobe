@@ -24,20 +24,25 @@ runs:
     - name: Run mutaprobe
       id: run
       shell: bash
+      env:
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        GITHUB_BASE_REF: ${{ github.base_ref }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_MAX_MUTANTS: ${{ inputs.max-mutants }}
       run: |
-        BASE="${{ inputs.base-ref }}"
-        if [ -z "$BASE" ] && [ -n "${{ github.base_ref }}" ]; then
-          BASE="origin/${{ github.base_ref }}"
+        BASE="$INPUT_BASE_REF"
+        if [ -z "$BASE" ] && [ -n "$GITHUB_BASE_REF" ]; then
+          BASE="origin/$GITHUB_BASE_REF"
         fi
-        ARGS="--max-mutants ${{ inputs.max-mutants }} --format markdown"
+        ARGS=(check --max-mutants "$INPUT_MAX_MUTANTS" --format markdown)
         if [ -n "$BASE" ]; then
-          ARGS="$ARGS --base $BASE"
+          ARGS+=(--base "$BASE")
         fi
-        if [ "${{ inputs.strict }}" = "true" ]; then
-          ARGS="$ARGS --strict"
+        if [ "$INPUT_STRICT" = "true" ]; then
+          ARGS+=(--strict)
         fi
         set +e
-        npx --yes mutaprobe check $ARGS > mutaprobe-report.md
+        npx --yes mutaprobe "${ARGS[@]}" > mutaprobe-report.md
         CODE=$?
         set -e
         echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
@@ -74,4 +79,6 @@ runs:
 
     - name: Enforce exit status
       shell: bash
-      run: exit ${{ steps.run.outputs.exit_code }}
+      env:
+        MUTAPROBE_EXIT_CODE: ${{ steps.run.outputs.exit_code }}
+      run: exit "$MUTAPROBE_EXIT_CODE"
