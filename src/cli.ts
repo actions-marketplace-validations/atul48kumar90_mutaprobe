@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { sliceGitDiff } from './diff.js';
-import { EXIT_CODES } from './types.js';
+import { EXIT_CODES, type DiffMode } from './types.js';
 import type { ReportFormat } from './index.js';
 
 function buildHookCmd(agent: HookAgent, opts: { global?: boolean; mutate?: boolean }): string {
@@ -458,7 +458,7 @@ export async function runCursorStopHook(options: {
 const HELP = `mutaprobe — sub-second Mutant Schemata & AI test-theater detector
 
 Usage:
-  mutaprobe [check] [options]   Run static test-theater audit + Mutant Schemata (Vitest/Node/Bun/Jest)
+  mutaprobe [check] [options]   Run static test-theater audit + Mutant Schemata (Vitest/Node/Bun/Jest/Python)
   mutaprobe audit [options]     Run <100ms runner-agnostic static AI test-theater audit only
   mutaprobe init [flags]        Install agent Stop hooks, rules, SKILL.md, MCP config, or GitHub Action
   mutaprobe mcp                 Start 2-tool stdio JSON-RPC 2.0 MCP server
@@ -468,10 +468,16 @@ Options (check / audit):
   --staged                      Inspect staged git changes only
   --files <path>                Explicit file(s) to check (repeatable)
   --ignore <glob>               Ignore matching path/glob (repeatable; also reads .mutaprobeignore)
-  --runner <name>               Test runner: auto | vitest | node | bun | jest (default: auto)
+  --runner <name>               Test runner: auto | vitest | node | bun | jest | python | pytest (default: auto)
   --max-mutants <n>             Max mutants to test (default 30; 0 = unlimited)
   --strict                      Also fail on HIGH-tier boundary/logic survivors & weak assertions
-  --format <fmt>                Output format: text | json | markdown | hook (default: text)
+  --format <fmt>                Output format: text | json | markdown | hook | sarif (default: text)
+  --sarif-out <path>            Also write a SARIF 2.1.0 report to <path> (for GitHub Code Scanning)
+  --no-cache                    Disable incremental .git/mutaprobe-cache.json mutant cache
+  --baseline <path>             Compare score against a baseline snapshot JSON file
+  --write-baseline <path>       Save current run metrics as a baseline snapshot JSON file
+  --ratchet                     Gate on score regression below --baseline (plus critical test theater)
+  --min-score <0..100>          Fail if Test Truth Score is below threshold
   --hook                        Run in <100ms agent Stop hook mode (works with --agent)
   --agent <name>                Hook protocol: claude | cursor | codex | antigravity | copilot (default: claude)
   --cursor-hook                 Alias for --hook --agent cursor
@@ -535,6 +541,12 @@ async function main(): Promise<void> {
         'max-mutants': { type: 'string' },
         strict: { type: 'boolean', default: false },
         format: { type: 'string', default: 'text' },
+        'sarif-out': { type: 'string' },
+        'no-cache': { type: 'boolean', default: false },
+        baseline: { type: 'string' },
+        'write-baseline': { type: 'string' },
+        ratchet: { type: 'boolean', default: false },
+        'min-score': { type: 'string' },
         hook: { type: 'boolean', default: false },
         agent: { type: 'string', default: 'claude' },
         'cursor-hook': { type: 'boolean', default: false },
@@ -629,11 +641,11 @@ async function main(): Promise<void> {
 
   if (command === 'audit' || command === 'check') {
     const format = values.format as ReportFormat;
-    if (!['text', 'json', 'markdown', 'hook'].includes(format)) {
-      console.error(`Invalid --format "${format}". Expected text | json | markdown | hook.`);
+    if (!['text', 'json', 'markdown', 'hook', 'sarif'].includes(format)) {
+      console.error(`Invalid --format "${format}". Expected text | json | markdown | hook | sarif.`);
       process.exit(EXIT_CODES.CONFIG_ERROR);
     }
-    const mode = values.files && values.files.length > 0
+    const mode: DiffMode = values.files && values.files.length > 0
       ? 'files'
       : values.base
         ? 'range'
@@ -650,19 +662,48 @@ async function main(): Promise<void> {
       process.exit(EXIT_CODES.CONFIG_ERROR);
     }
 
-    const runner = values.runner as 'auto' | 'vitest' | 'node' | 'bun' | 'jest';
-    if (!['auto', 'vitest', 'node', 'bun', 'jest'].includes(runner)) {
-      console.error(`Invalid --runner "${runner}". Expected auto | vitest | node | bun | jest.`);
+    let minScore: number | undefined;
+    if (values['min-score'] !== undefined) {
+      minScore = Number(values['min-score']);
+      if (!Number.isInteger(minScore) || minScore < 0 || minScore > 100) {
+        console.error(`Invalid --min-score "${values['min-score']}". Expected an integer between 0 and 100.`);
+        process.exit(EXIT_CODES.CONFIG_ERROR);
+      }
+    }
+
+    const runner = values.runner as 'auto' | 'vitest' | 'node' | 'bun' | 'jest' | 'python' | 'pytest';
+    if (!['auto', 'vitest', 'node', 'bun', 'jest', 'python', 'pytest'].includes(runner)) {
+      console.error(`Invalid --runner "${runner}". Expected auto | vitest | node | bun | jest | python | pytest.`);
       process.exit(EXIT_CODES.CONFIG_ERROR);
     }
 
-    const { formatReport, runAudit, runCheck } = await import('./index.js');
+    const { formatReport, formatSarif, runAudit, runCheck } = await import('./index.js');
+    const sharedOpts = {
+      cwd,
+      mode,
+      baseRef: values.base,
+      files: values.files,
+      ignore: values.ignore,
+      strict: values.strict,
+      baselinePath: values.baseline,
+      writeBaselinePath: values['write-baseline'],
+      ratchet: values.ratchet,
+      minScore,
+    };
     const report =
       command === 'audit'
-        ? await runAudit({ cwd, mode, baseRef: values.base, files: values.files, ignore: values.ignore, strict: values.strict })
-        : await runCheck({ cwd, mode, baseRef: values.base, files: values.files, ignore: values.ignore, runner, maxMutants, strict: values.strict });
+        ? await runAudit(sharedOpts)
+        : await runCheck({ ...sharedOpts, runner, maxMutants, noCache: values['no-cache'] });
 
-    await flushAndExit(report.exitCode, formatReport(report, format));
+    if (values['sarif-out']) {
+      const outPath = path.resolve(cwd, values['sarif-out']);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, `${formatSarif(report, readPackageVersion())}\n`);
+    }
+
+    const output =
+      format === 'sarif' ? formatSarif(report, readPackageVersion()) : formatReport(report, format);
+    await flushAndExit(report.exitCode, output);
   }
 
   console.error(`Unknown command "${command}". Run "mutaprobe --help" for usage.`);

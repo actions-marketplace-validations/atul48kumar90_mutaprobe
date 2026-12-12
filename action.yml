@@ -1,5 +1,5 @@
 name: 'mutaprobe'
-description: 'Sub-second diff-scoped Mutant Schemata & AI test-theater gate for Vitest, Node, Bun, Jest, and TS/JS PRs'
+description: 'Sub-second diff-scoped Mutant Schemata & AI test-theater gate for Vitest, Node, Bun, Jest, Python, and monorepo PRs'
 branding:
   icon: 'shield'
   color: 'orange'
@@ -9,7 +9,7 @@ inputs:
     required: false
     default: ''
   runner:
-    description: 'Test runner override: auto | vitest | node | bun | jest'
+    description: 'Test runner override: auto | vitest | node | bun | jest | python | pytest'
     required: false
     default: 'auto'
   strict:
@@ -24,6 +24,26 @@ inputs:
     description: 'Post or update a sticky Markdown PR comment'
     required: false
     default: 'true'
+  sarif-file:
+    description: 'Optional output path for SARIF 2.1.0 report (e.g. mutaprobe.sarif)'
+    required: false
+    default: ''
+  upload-sarif:
+    description: 'Upload SARIF results to GitHub Code Scanning for inline PR diff annotations (requires security-events: write)'
+    required: false
+    default: 'false'
+  baseline-file:
+    description: 'Optional baseline snapshot JSON file for Truth Score delta & ratchet'
+    required: false
+    default: ''
+  ratchet:
+    description: 'Fail only on score regression below baseline-file plus critical test theater'
+    required: false
+    default: 'false'
+  min-score:
+    description: 'Optional minimum Test Truth Score threshold (0-100)'
+    required: false
+    default: ''
 
 runs:
   using: 'composite'
@@ -37,6 +57,11 @@ runs:
         INPUT_RUNNER: ${{ inputs.runner }}
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_MAX_MUTANTS: ${{ inputs.max-mutants }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        INPUT_BASELINE_FILE: ${{ inputs.baseline-file }}
+        INPUT_RATCHET: ${{ inputs.ratchet }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
       run: |
         BASE="$INPUT_BASE_REF"
         if [ -z "$BASE" ] && [ -n "$GITHUB_BASE_REF" ]; then
@@ -49,13 +74,37 @@ runs:
         if [ "$INPUT_STRICT" = "true" ]; then
           ARGS+=(--strict)
         fi
+        SARIF_OUT="$INPUT_SARIF_FILE"
+        if [ "$INPUT_UPLOAD_SARIF" = "true" ] && [ -z "$SARIF_OUT" ]; then
+          SARIF_OUT="${RUNNER_TEMP:-/tmp}/mutaprobe.sarif"
+        fi
+        if [ -n "$SARIF_OUT" ]; then
+          ARGS+=(--sarif-out "$SARIF_OUT")
+          echo "sarif_path=$SARIF_OUT" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -n "$INPUT_BASELINE_FILE" ]; then
+          ARGS+=(--baseline "$INPUT_BASELINE_FILE")
+        fi
+        if [ "$INPUT_RATCHET" = "true" ]; then
+          ARGS+=(--ratchet)
+        fi
+        if [ -n "$INPUT_MIN_SCORE" ]; then
+          ARGS+=(--min-score "$INPUT_MIN_SCORE")
+        fi
         set +e
         REPORT_PATH="${RUNNER_TEMP:-/tmp}/mutaprobe-report.md"
-        npx --yes mutaprobe@0.2.1 "${ARGS[@]}" > "$REPORT_PATH"
+        npx --yes mutaprobe@0.3.0 "${ARGS[@]}" > "$REPORT_PATH"
         CODE=$?
         set -e
         echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
         cat "$REPORT_PATH"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: inputs.upload-sarif == 'true' && steps.run.outputs.sarif_path != ''
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.run.outputs.sarif_path }}
 
     - name: Post sticky PR report
       if: inputs.comment == 'true' && github.event_name == 'pull_request'

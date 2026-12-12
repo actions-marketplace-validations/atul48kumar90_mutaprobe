@@ -21,12 +21,15 @@ export type TheaterRuleId =
   | 'SELF_MOCKING_TARGET'
   | 'ZERO_ASSERTION_TEST'
   | 'ASSERTION_REMOVED_IN_DIFF'
+  | 'ASSERTION_WEAKENED_IN_DIFF'
   | 'COMMENTED_OUT_ASSERTION'
   | 'SWALLOWED_ERROR_IN_TEST'
   | 'TEST_SKIPPED_OR_FOCUSED'
   | 'TAUTOLOGY_ASSERTION'
   | 'WEAK_ASSERTION_ONLY'
-  | 'MOCK_ONLY_ASSERTION';
+  | 'MOCK_ONLY_ASSERTION'
+  | 'MOCK_ECHO_ASSERTION'
+  | 'SNAPSHOT_ONLY_ASSERTION';
 
 export interface TheaterFinding {
   ruleId: TheaterRuleId;
@@ -44,9 +47,12 @@ export type MutantOperatorId =
   | 'THROW_DROP'
   | 'AWAIT_DROP'
   | 'CATCH_SWALLOW'
+  | 'ASYNC_PROMISE_DROP'
   | 'BOUNDARY_SHIFT'
   | 'EQUALITY_FLIP'
-  | 'LOGICAL_OR_RETURN_FLIP';
+  | 'LOGICAL_OR_RETURN_FLIP'
+  | 'ARRAY_METHOD_FLIP'
+  | 'TERNARY_BRANCH_FLIP';
 
 export type MutantKind = 'expr' | 'stmt';
 
@@ -92,13 +98,38 @@ export type MutantStatus =
   | 'NO_COVERAGE'
   | 'INCONCLUSIVE';
 
+export interface RepairTarget {
+  suggestedTestFile?: string;
+  coveringTestNames?: string[];
+}
+
 export interface MutantOutcome {
   mutant: MutantSite;
   status: MutantStatus;
   killedBy?: TestRef;
   coveringTests: TestRef[];
   durationMs: number;
+  cached?: boolean;
+  repairTarget?: RepairTarget;
 }
+
+export interface BaselineDelta {
+  previousScore: number;
+  delta: number;
+  regressed: boolean;
+}
+
+export interface BaselineSnapshot {
+  version: 1;
+  truthScore: number;
+  mutantsGenerated: number;
+  mutantsKilled: number;
+  theaterCount: number;
+  updatedAt: string;
+}
+
+export type RunnerName = 'vitest' | 'node' | 'bun' | 'jest' | 'python';
+export type RunnerOption = 'auto' | RunnerName | 'pytest';
 
 export interface BaselineResult {
   ok: boolean;
@@ -131,12 +162,17 @@ export interface CheckOptions {
   baseRef?: string;
   files?: string[];
   ignore?: string[];
-  runner?: 'auto' | 'vitest' | 'node' | 'bun' | 'jest';
+  runner?: RunnerOption;
   maxMutants?: number;
   strict?: boolean;
   hookMode?: boolean;
   auditOnly?: boolean;
   preSliced?: DiffSlice;
+  noCache?: boolean;
+  baselinePath?: string;
+  writeBaselinePath?: string;
+  ratchet?: boolean;
+  minScore?: number;
 }
 
 export interface CheckReport {
@@ -158,7 +194,10 @@ export interface CheckReport {
     noCoverage: number;
     inconclusive: number;
     criticalBlocking: number;
+    cacheHits?: number;
   };
+  baselineDelta?: BaselineDelta;
+  workspaces?: string[];
   errorMessage?: string;
 }
 

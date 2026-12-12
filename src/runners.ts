@@ -5,11 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
-import { isIgnoredPath, isTestFile, loadIgnorePatterns, normalizePosix } from './diff.js';
+import { isIgnoredPath, isPythonFile, isTestFile, loadIgnorePatterns, normalizePosix } from './diff.js';
+import { detectPythonTests, PythonTestAdapter } from './python.js';
 import type {
   BaselineResult,
   MutantOutcome,
   MutantSite,
+  RunnerName,
   SchemataPlan,
   TestRef,
 } from './types.js';
@@ -67,7 +69,7 @@ export function discoverTestFiles(cwd: string): string[] {
       if (isIgnoredPath(rel, ignorePatterns)) continue;
       if (entry.isDirectory()) {
         walk(abs);
-      } else if (entry.isFile() && isTestFile(rel)) {
+      } else if (entry.isFile() && !isPythonFile(rel) && isTestFile(rel)) {
         found.push(rel);
       }
     }
@@ -118,7 +120,7 @@ export async function detectNodeTest(
   return (samples ?? readSampleTestContents(cwd)).some((c) => /['"]node:test['"]/.test(c));
 }
 
-export async function detectRunner(cwd: string): Promise<'vitest' | 'bun' | 'jest' | 'node' | null> {
+export async function detectRunner(cwd: string): Promise<RunnerName | null> {
   if (await detectVitest(cwd)) return 'vitest';
   const pkg = readPkg(cwd);
   if (await detectJest(cwd, pkg)) {
@@ -138,6 +140,7 @@ export async function detectRunner(cwd: string): Promise<'vitest' | 'bun' | 'jes
   const samples = readSampleTestContents(cwd);
   if (samples.some((c) => /['"]bun:test['"]/.test(c))) return 'bun';
   if (samples.some((c) => /['"]node:test['"]/.test(c))) return 'node';
+  if (detectPythonTests(cwd)) return 'python';
   return null;
 }
 
@@ -146,6 +149,7 @@ export async function autoSelectAdapter(cwd: string): Promise<RunnerAdapter> {
   if (detected === 'bun') return new BunTestAdapter();
   if (detected === 'jest') return new JestAdapter();
   if (detected === 'node') return new NodeTestAdapter();
+  if (detected === 'python') return new PythonTestAdapter();
   return new VitestAdapter();
 }
 
@@ -699,12 +703,17 @@ module.exports = {
     }
 
     this.wrapperConfigPath = path.join(tmpDir, 'jest.config.cjs');
+    const jestCacheDir = path.join(tmpDir, 'jest-cache');
     const isAsync = baseInfo.kind === 'esm';
+    // Schemata source code is identical for baseline and all mutant runs (selection happens via env var),
+    // so caching transpiled modules inside tmpDir/jest-cache eliminates redundant ts.transpileModule work!
     const mergeBody = `const prevSetup = Array.isArray(base.setupFilesAfterEnv) ? base.setupFilesAfterEnv : [];
   return {
     ...base,
     rootDir: ${JSON.stringify(cwd)},
-    cache: false,
+    cache: true,
+    cacheDirectory: ${JSON.stringify(jestCacheDir)},
+    watchman: false,
     setupFilesAfterEnv: [...prevSetup, ${JSON.stringify(setupPath)}],
     transform: { '^.+\\\\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$': ${JSON.stringify(transformerPath)} },
   };`;
@@ -717,9 +726,78 @@ module.exports = {
   }
 
   protected buildCommand(testFile: string, options: { bail: boolean }): { command: string; args: string[] } {
-    const args = ['--config', this.wrapperConfigPath, '--runInBand', '--no-cache', '--silent', '--passWithNoTests'];
+    const args = [
+      '--config',
+      this.wrapperConfigPath,
+      '--runInBand',
+      '--watchman=false',
+      '--silent',
+      '--passWithNoTests',
+      '--runTestsByPath',
+    ];
     if (options.bail) args.push('--bail');
     args.push(safeTestArg(testFile));
     return { command: this.jestBin, args };
+  }
+
+  override async runMutant(
+    mutant: MutantSite,
+    coveringTests: TestRef[],
+    options: RunnerOptions,
+  ): Promise<MutantOutcome> {
+    const start = performance.now();
+    if (coveringTests.length === 0) {
+      return { mutant, status: 'NO_COVERAGE', coveringTests: [], durationMs: 0 };
+    }
+    // Batch all covering test files into one Jest invocation with --bail to avoid paying Jest boot overhead per file
+    const uniqueFiles = [...new Set(coveringTests.map((t) => t.file))].sort(
+      (a, b) =>
+        (this.baselineFileDurations.get(a) ?? Number.MAX_SAFE_INTEGER) -
+        (this.baselineFileDurations.get(b) ?? Number.MAX_SAFE_INTEGER),
+    );
+    const totalBaseMs = uniqueFiles.reduce((sum, f) => sum + (this.baselineFileDurations.get(f) ?? 250), 0);
+    const timeoutMs = Math.max(options.minTimeoutMs ?? 3_000, Math.ceil(totalBaseMs * (options.timeoutMultiplier ?? 5)));
+    const args = [
+      '--config',
+      this.wrapperConfigPath,
+      '--runInBand',
+      '--watchman=false',
+      '--silent',
+      '--passWithNoTests',
+      '--bail',
+      '--runTestsByPath',
+      ...uniqueFiles.map((f) => safeTestArg(f)),
+    ];
+    const res = await spawnWithTimeout({
+      command: this.jestBin,
+      args,
+      cwd: options.cwd,
+      env: { MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '' },
+      timeoutMs,
+    });
+    if (res.timedOut || /__MP_HIT_LIMIT__/.test(res.stderr + res.stdout)) {
+      return {
+        mutant,
+        status: 'KILLED_TIMEOUT',
+        killedBy: { file: uniqueFiles[0], name: uniqueFiles[0] },
+        coveringTests,
+        durationMs: Math.round(performance.now() - start),
+      };
+    }
+    if (res.exitCode !== 0) {
+      return {
+        mutant,
+        status: 'KILLED',
+        killedBy: { file: uniqueFiles[0], name: uniqueFiles[0] },
+        coveringTests,
+        durationMs: Math.round(performance.now() - start),
+      };
+    }
+    return {
+      mutant,
+      status: 'SURVIVED',
+      coveringTests,
+      durationMs: Math.round(performance.now() - start),
+    };
   }
 }

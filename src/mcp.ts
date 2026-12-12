@@ -48,16 +48,24 @@ const TOOLS = [
   {
     name: 'verify_diff',
     description:
-      'Run diff-scoped Mutant Schemata (auto-detects Vitest, Node node:test, Bun test, or Jest) + static test-theater audit to prove tests catch logic regressions.',
+      'Run diff-scoped Mutant Schemata (auto-detects Vitest, Node node:test, Bun test, Jest, Python pytest/unittest, and monorepo workspaces) + static test-theater audit with incremental caching and targeted repair hints.',
     inputSchema: {
       type: 'object',
       properties: {
         base: { type: 'string', description: 'Optional git base ref (e.g. origin/main) for range diff.' },
         staged: { type: 'boolean', description: 'Verify staged changes only.' },
-        runner: { type: 'string', enum: ['auto', 'vitest', 'node', 'bun', 'jest'], description: 'Test runner override.' },
+        runner: {
+          type: 'string',
+          enum: ['auto', 'vitest', 'node', 'bun', 'jest', 'python', 'pytest'],
+          description: 'Test runner override.',
+        },
         ignore: { type: 'array', items: { type: 'string' }, description: 'Optional glob patterns to ignore.' },
         maxMutants: { type: 'number', description: 'Cap mutants tested (default 30, 0 for unlimited).' },
         strict: { type: 'boolean', description: 'Fail on HIGH-tier boundary/logic survivors too.' },
+        noCache: { type: 'boolean', description: 'Disable incremental mutant cache.' },
+        baseline: { type: 'string', description: 'Optional baseline snapshot path for delta/ratchet.' },
+        ratchet: { type: 'boolean', description: 'Gate only on score regression below baseline + critical theater.' },
+        minScore: { type: 'number', description: 'Minimum required Test Truth Score (0-100).' },
       },
       additionalProperties: false,
     },
@@ -118,13 +126,32 @@ export async function handleMcpRequest(
           ? args.maxMutants
           : 30;
       const rawRunner = typeof args.runner === 'string' ? args.runner : 'auto';
-      const runner = (['auto', 'vitest', 'node', 'bun', 'jest'].includes(rawRunner) ? rawRunner : 'auto') as
-        | 'auto'
-        | 'vitest'
-        | 'node'
-        | 'bun'
-        | 'jest';
-      const report = await runCheck({ cwd, mode, baseRef, ignore, runner, maxMutants, strict });
+      const runner = (
+        ['auto', 'vitest', 'node', 'bun', 'jest', 'python', 'pytest'].includes(rawRunner) ? rawRunner : 'auto'
+      ) as 'auto' | 'vitest' | 'node' | 'bun' | 'jest' | 'python' | 'pytest';
+      const noCache = Boolean(args.noCache);
+      const baselinePath = typeof args.baseline === 'string' ? args.baseline : undefined;
+      const ratchet = Boolean(args.ratchet);
+      const minScore =
+        typeof args.minScore === 'number' &&
+        Number.isInteger(args.minScore) &&
+        args.minScore >= 0 &&
+        args.minScore <= 100
+          ? args.minScore
+          : undefined;
+      const report = await runCheck({
+        cwd,
+        mode,
+        baseRef,
+        ignore,
+        runner,
+        maxMutants,
+        strict,
+        noCache,
+        baselinePath,
+        ratchet,
+        minScore,
+      });
       return {
         jsonrpc: '2.0',
         id: req.id,

@@ -3,10 +3,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DiffMode, DiffSlice, FileDiffSpan } from './types.js';
 
-const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
-const IGNORED_SEGMENTS = new Set(['node_modules', 'dist', 'build', 'coverage', '.git']);
-const TEST_FILE_PATTERN =
+const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py']);
+const IGNORED_SEGMENTS = new Set([
+  'node_modules',
+  'dist',
+  'build',
+  'coverage',
+  '.git',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.tox',
+]);
+const JS_TEST_FILE_PATTERN =
   /(^|\/)(__tests__|tests?)\/.*\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$|\.(test|spec|e2e|integration)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const PY_TEST_FILE_PATTERN = /(^|\/)(test_[^/]+\.py|[^/]+_test\.py)$/;
+const PY_NON_TEST_BASENAMES = new Set(['__init__.py', 'conftest.py', 'setup.py']);
 const HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
 
 const globCache = new Map<string, RegExp>();
@@ -95,6 +109,10 @@ export function isIgnoredPath(relPath: string, patterns: string[]): boolean {
   return false;
 }
 
+export function isPythonFile(relPath: string): boolean {
+  return normalizePosix(relPath).toLowerCase().endsWith('.py');
+}
+
 export function isSupportedCodeFile(relPath: string): boolean {
   const normalized = normalizePosix(relPath);
   if (normalized.endsWith('.d.ts') || normalized.endsWith('.d.mts') || normalized.endsWith('.d.cts')) {
@@ -105,7 +123,13 @@ export function isSupportedCodeFile(relPath: string): boolean {
 }
 
 export function isTestFile(relPath: string): boolean {
-  return TEST_FILE_PATTERN.test(normalizePosix(relPath));
+  const normalized = normalizePosix(relPath);
+  if (isPythonFile(normalized)) {
+    const base = path.posix.basename(normalized);
+    if (PY_NON_TEST_BASENAMES.has(base)) return false;
+    return PY_TEST_FILE_PATTERN.test(normalized) || /(^|\/)tests?\/.*\.py$/.test(normalized);
+  }
+  return JS_TEST_FILE_PATTERN.test(normalized);
 }
 
 function splitAndSort(

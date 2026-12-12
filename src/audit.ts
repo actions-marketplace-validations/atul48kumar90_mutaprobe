@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
+import { isPythonFile } from './diff.js';
+import { auditPythonTestFile } from './python.js';
 import type { FileDiffSpan, TheaterFinding } from './types.js';
 
 const SKIP_IDENTIFIERS = new Set(['xit', 'xtest', 'xdescribe', 'fit', 'ftest', 'fdescribe']);
@@ -24,6 +26,22 @@ const MOCK_ONLY_MATCHERS = new Set([
   'toHaveReturned',
   'toHaveReturnedTimes',
 ]);
+const SNAPSHOT_MATCHERS = new Set([
+  'toMatchSnapshot',
+  'toMatchInlineSnapshot',
+  'toThrowErrorMatchingSnapshot',
+  'toThrowErrorMatchingInlineSnapshot',
+]);
+const MOCK_STUB_METHODS = new Set([
+  'mockReturnValue',
+  'mockReturnValueOnce',
+  'mockResolvedValue',
+  'mockResolvedValueOnce',
+]);
+const STRONG_ASSERT_LINE_RE =
+  /\.(toBe|toEqual|toStrictEqual|toMatchObject|toContain|toContainEqual|toHaveLength|toMatch)\s*\(|\.(toThrow|toThrowError)\s*\(\s*[^)\s]|\bassert\.(strictEqual|deepStrictEqual|deepEqual|equal|match|throws|rejects)\s*\(/g;
+const WEAK_ASSERT_LINE_RE =
+  /\.(toBeDefined|toBeTruthy|toBeFalsy|toBeUndefined|toBeNull)\s*\(\s*\)|\.not\.toThrow\s*\(\s*\)|(?<!\.not)\.toThrow\s*\(\s*\)/g;
 const HELPER_ASSERT_RE = /^(assert|expect|verify|check)/i;
 const ASSERT_LINE_RE = /\b(expect\s*\(|assert\s*[.(]|expectTypeOf\s*\()/g;
 const COMMENTED_ASSERT_RE = /^\s*(\/\/|\/\*)\s*(await\s+)?(expect\s*\(|assert\s*[.(])/;
@@ -127,6 +145,9 @@ export function auditTestFile(file: {
   removedLines: string[];
 }): TheaterFinding[] {
   const { relPath, content, addedLines, removedLines } = file;
+  if (isPythonFile(relPath)) {
+    return auditPythonTestFile(file);
+  }
   const findings: TheaterFinding[] = [];
   const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
   const testSubjectStem = normalizeModuleStem(relPath);
@@ -190,28 +211,48 @@ export function auditTestFile(file: {
 
   if (removedLines.length > 0) {
     let removedAsserts = 0;
+    let removedStrong = 0;
+    let removedWeak = 0;
     for (const line of removedLines) {
       const trimmed = line.trim();
       if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
       const matches = trimmed.match(ASSERT_LINE_RE);
       if (matches) removedAsserts += matches.length;
+      const strongM = trimmed.match(STRONG_ASSERT_LINE_RE);
+      if (strongM) removedStrong += strongM.length;
+      const weakM = trimmed.match(WEAK_ASSERT_LINE_RE);
+      if (weakM) removedWeak += weakM.length;
     }
     if (removedAsserts > 0) {
       let addedAsserts = 0;
+      let addedStrong = 0;
+      let addedWeak = 0;
       for (const ln of addedLines) {
         const text = (contentLines[ln - 1] ?? '').trim();
         if (text.startsWith('//') || text.startsWith('*')) continue;
         const matches = text.match(ASSERT_LINE_RE);
         if (matches) addedAsserts += matches.length;
+        const strongM = text.match(STRONG_ASSERT_LINE_RE);
+        if (strongM) addedStrong += strongM.length;
+        const weakM = text.match(WEAK_ASSERT_LINE_RE);
+        if (weakM) addedWeak += weakM.length;
       }
+      const firstLine = addedLines.size > 0 ? Math.min(...addedLines) : 1;
       if (removedAsserts > addedAsserts) {
-        const firstLine = addedLines.size > 0 ? Math.min(...addedLines) : 1;
         findings.push({
           ruleId: 'ASSERTION_REMOVED_IN_DIFF',
           tier: 'CRITICAL',
           file: relPath,
           line: firstLine,
           message: `Diff removed ${removedAsserts} assertion(s) and only added ${addedAsserts} — verify existing tests were not weakened to get green.`,
+        });
+      } else if (removedStrong > addedStrong && addedWeak > removedWeak) {
+        findings.push({
+          ruleId: 'ASSERTION_WEAKENED_IN_DIFF',
+          tier: 'CRITICAL',
+          file: relPath,
+          line: firstLine,
+          message: `Diff replaced ${removedStrong - addedStrong} strong assertion(s) with weak existence/non-throw matcher(s) — assert concrete behavior instead.`,
         });
       }
     }
@@ -221,6 +262,7 @@ export function auditTestFile(file: {
     let assertCount = 0;
     let hasHelperAssert = false;
     const expectCalls: ExpectCallInfo[] = [];
+    const mockStubbedValues = new Set<string>();
     const ctxParamName =
       cb.parameters.length > 0 && ts.isIdentifier(cb.parameters[0].name)
         ? cb.parameters[0].name.text
@@ -278,6 +320,14 @@ export function auditTestFile(file: {
         }
 
         const expr = node.expression;
+        if (
+          ts.isPropertyAccessExpression(expr) &&
+          MOCK_STUB_METHODS.has(expr.name.text) &&
+          node.arguments.length >= 1
+        ) {
+          const stubVal = normalizeExprText(sf, node.arguments[0]);
+          if (stubVal) mockStubbedValues.add(stubVal);
+        }
         if (ts.isIdentifier(expr)) {
           if (
             expr.text === 'expect' ||
@@ -350,6 +400,7 @@ export function auditTestFile(file: {
         });
       } else {
         const allMockOnly = expectCalls.every((c) => Boolean(c.matcherName && MOCK_ONLY_MATCHERS.has(c.matcherName)));
+        const allSnapshotOnly = expectCalls.every((c) => Boolean(c.matcherName && SNAPSHOT_MATCHERS.has(c.matcherName)));
         if (allMockOnly) {
           findings.push({
             ruleId: 'MOCK_ONLY_ASSERTION',
@@ -358,6 +409,34 @@ export function auditTestFile(file: {
             line: testLine,
             message: 'Test only checks mock call assertions (toHaveBeenCalled*) without asserting return values or real state changes.',
           });
+        } else if (allSnapshotOnly) {
+          findings.push({
+            ruleId: 'SNAPSHOT_ONLY_ASSERTION',
+            tier: 'HIGH',
+            file: relPath,
+            line: testLine,
+            message: 'Test only uses snapshot assertions (toMatchSnapshot*) without verifying concrete behavioral expectations.',
+          });
+        } else if (mockStubbedValues.size > 0) {
+          const nonMockCalls = expectCalls.filter((c) => !(c.matcherName && MOCK_ONLY_MATCHERS.has(c.matcherName)));
+          const allEcho =
+            nonMockCalls.length > 0 &&
+            nonMockCalls.every(
+              (c) =>
+                !c.isNegated &&
+                Boolean(c.matcherName && TAUTOLOGY_MATCHERS.has(c.matcherName)) &&
+                c.matcherArgText !== undefined &&
+                mockStubbedValues.has(c.matcherArgText),
+            );
+          if (allEcho) {
+            findings.push({
+              ruleId: 'MOCK_ECHO_ASSERTION',
+              tier: 'HIGH',
+              file: relPath,
+              line: testLine,
+              message: 'Test only asserts that a mocked dependency echoed back its hardcoded stub value without verifying real logic.',
+            });
+          }
         }
       }
     }

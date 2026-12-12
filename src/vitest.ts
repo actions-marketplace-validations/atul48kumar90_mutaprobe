@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -8,6 +9,7 @@ import type {
   BaselineResult,
   MutantOutcome,
   MutantSite,
+  RunnerName,
   SchemataPlan,
   TestRef,
 } from './types.js';
@@ -19,7 +21,7 @@ export interface RunnerOptions {
 }
 
 export interface RunnerAdapter {
-  readonly name: 'vitest' | 'node' | 'bun' | 'jest';
+  readonly name: RunnerName;
   readonly concurrency?: number;
   detect(cwd: string): Promise<boolean>;
   runBaseline(plan: SchemataPlan, options: RunnerOptions): Promise<BaselineResult>;
@@ -169,6 +171,66 @@ function makeTestKey(file: string, name: string): string {
   return `${file}::${name}`;
 }
 
+function spawnVitestCli(input: {
+  bin: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string | undefined>;
+  timeoutMs: number;
+}): Promise<{ exitCode: number; timedOut: boolean; stdout: string; stderr: string; durationMs: number }> {
+  const start = performance.now();
+  return new Promise((resolve, reject) => {
+    const child = spawn(input.bin, input.args, {
+      cwd: input.cwd,
+      env: { ...process.env, ...input.env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const MAX_BYTES = 1024 * 1024;
+    child.stdout?.on('data', (c) => {
+      if (stdout.length < MAX_BYTES) stdout += String(c).slice(0, MAX_BYTES - stdout.length);
+    });
+    child.stderr?.on('data', (c) => {
+      if (stderr.length < MAX_BYTES) stderr += String(c).slice(0, MAX_BYTES - stderr.length);
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }, input.timeoutMs);
+    timer.unref?.();
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        exitCode: code ?? (timedOut ? 137 : 1),
+        timedOut,
+        stdout,
+        stderr,
+        durationMs: Math.round(performance.now() - start),
+      });
+    });
+  });
+}
+
+function findLocalVitestBin(cwd: string): string | null {
+  const localBin = path.join(cwd, 'node_modules', '.bin', 'vitest');
+  return fs.existsSync(localBin) ? localBin : null;
+}
+
 export class VitestAdapter implements RunnerAdapter {
   readonly name = 'vitest' as const;
   private vitest: Vitest | null = null;
@@ -178,12 +240,16 @@ export class VitestAdapter implements RunnerAdapter {
   private maxBaselineHitCount = 0;
   private activePlan: SchemataPlan | null = null;
   private activeCwd = '';
+  // Legacy Vitest 1.x/2.x CLI schemata fallback (enables global mutaprobe without global vitest peer dep)
+  private cliFallbackBin: string | null = null;
+  private cliFallbackConfigPath: string | null = null;
+  private cliFallbackBaselineMs = 1500;
 
   async detect(cwd: string): Promise<boolean> {
     return detectVitest(cwd);
   }
 
-  private createTempSetupFile(vitestImportSpecifier: string): string {
+  private ensureSetupTmpDir(): string {
     if (!this.setupTmpDir) {
       this.setupTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mutaprobe-vitest-'));
       try {
@@ -192,9 +258,149 @@ export class VitestAdapter implements RunnerAdapter {
         // non-POSIX filesystem
       }
     }
-    const setupPath = path.join(this.setupTmpDir, 'vitest-setup.mjs');
+    return this.setupTmpDir;
+  }
+
+  private createTempSetupFile(vitestImportSpecifier: string): string {
+    const dir = this.ensureSetupTmpDir();
+    const setupPath = path.join(dir, 'vitest-setup.mjs');
     fs.writeFileSync(setupPath, buildVitestSetupSource(vitestImportSpecifier));
     return setupPath;
+  }
+
+  private async runLegacyCliBaseline(plan: SchemataPlan, cwd: string, startMs: number): Promise<BaselineResult> {
+    const bin = findLocalVitestBin(cwd);
+    if (!bin) {
+      throw new Error('Vitest >=3.0.0 runtime unavailable and local node_modules/.bin/vitest not found.');
+    }
+    const dir = this.ensureSetupTmpDir();
+    const planMap: Record<string, string> = {};
+    for (const [absPath, entry] of plan.filesByAbsPath.entries()) {
+      planMap[path.resolve(absPath)] = entry.code;
+      try {
+        planMap[fs.realpathSync(absPath)] = entry.code;
+      } catch {
+        // ignore
+      }
+    }
+    const planPath = path.join(dir, 'plan.json');
+    fs.writeFileSync(planPath, JSON.stringify(planMap));
+
+    const setupPath = path.join(dir, 'legacy-setup.mjs');
+    fs.writeFileSync(
+      setupPath,
+      `import fs from 'node:fs';
+const __mpHits = new Set();
+const __mpHitsFile = process.env.MUTAPROBE_HITS_FILE || '';
+globalThis.__MP_M__ = Number(process.env.MUTAPROBE_ACTIVE_ID || '0');
+globalThis.__MP_LIM__ = 50000;
+globalThis.__MP_C__ = 0;
+globalThis.__MP_HIT__ = (id) => {
+  if (!__mpHits.has(id)) {
+    __mpHits.add(id);
+    if (__mpHitsFile) {
+      try { fs.appendFileSync(__mpHitsFile, id + '\\n'); } catch {}
+    }
+  }
+};
+`,
+    );
+
+    const configPath = path.join(dir, 'vitest.config.mjs');
+    fs.writeFileSync(
+      configPath,
+      `import fs from 'node:fs';
+import path from 'node:path';
+const plan = JSON.parse(fs.readFileSync(${JSON.stringify(planPath)}, 'utf8'));
+export default {
+  root: ${JSON.stringify(cwd)},
+  plugins: [{
+    name: 'mutaprobe:schemata',
+    enforce: 'pre',
+    load(id) {
+      const clean = path.resolve(id.split('?')[0]);
+      return plan[clean] ? { code: plan[clean] } : null;
+    },
+  }],
+  server: { fs: { allow: [${JSON.stringify(cwd)}, ${JSON.stringify(dir)}] } },
+  test: {
+    watch: false,
+    setupFiles: [${JSON.stringify(setupPath)}],
+    pool: 'forks',
+    coverage: { enabled: false },
+  },
+};
+`,
+    );
+
+    this.cliFallbackBin = bin;
+    this.cliFallbackConfigPath = configPath;
+
+    const hitsFile = path.join(dir, 'baseline-hits.log');
+    const res = await spawnVitestCli({
+      bin,
+      args: ['run', '--config', configPath, '--silent'],
+      cwd,
+      env: { MUTAPROBE_ACTIVE_ID: '0', MUTAPROBE_HITS_FILE: hitsFile },
+      timeoutMs: 60_000,
+    });
+    this.cliFallbackBaselineMs = Math.max(500, res.durationMs);
+
+    const hitMap = new Map<number, TestRef[]>();
+    if (res.exitCode !== 0 || res.timedOut) {
+      return {
+        ok: false,
+        durationMs: Math.round(performance.now() - startMs),
+        hitMap,
+        testDurationsMs: new Map(),
+        errorMessage: (res.stderr || res.stdout).trim() || `Vitest baseline failed with exit ${res.exitCode}.`,
+      };
+    }
+
+    if (fs.existsSync(hitsFile)) {
+      const ids = new Set<number>();
+      for (const line of fs.readFileSync(hitsFile, 'utf8').split(/\r?\n/)) {
+        const n = Number(line.trim());
+        if (Number.isInteger(n) && n > 0) ids.add(n);
+      }
+      for (const id of ids) {
+        hitMap.set(id, [{ file: 'vitest-suite', name: 'vitest-suite' }]);
+      }
+    }
+
+    return {
+      ok: true,
+      durationMs: Math.round(performance.now() - startMs),
+      hitMap,
+      testDurationsMs: new Map([['vitest-suite', this.cliFallbackBaselineMs]]),
+    };
+  }
+
+  private async runLegacyCliMutant(
+    mutant: MutantSite,
+    coveringTests: TestRef[],
+    options: RunnerOptions,
+  ): Promise<MutantOutcome> {
+    const startMs = performance.now();
+    const timeoutMs = Math.max(
+      options.minTimeoutMs ?? 3000,
+      Math.ceil(this.cliFallbackBaselineMs * (options.timeoutMultiplier ?? 5)),
+    );
+    const res = await spawnVitestCli({
+      bin: this.cliFallbackBin!,
+      args: ['run', '--config', this.cliFallbackConfigPath!, '--bail=1', '--silent'],
+      cwd: this.activeCwd,
+      env: { MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '' },
+      timeoutMs,
+    });
+    const durationMs = Math.round(performance.now() - startMs);
+    if (res.timedOut || /__MP_HIT_LIMIT__/.test(res.stderr + res.stdout)) {
+      return { mutant, status: 'KILLED_TIMEOUT', coveringTests, durationMs };
+    }
+    if (res.exitCode !== 0) {
+      return { mutant, status: 'KILLED', coveringTests, durationMs };
+    }
+    return { mutant, status: 'SURVIVED', coveringTests, durationMs };
   }
 
   private async bootVitest(plan: SchemataPlan, cwd: string): Promise<TestSpecification[]> {
@@ -301,8 +507,19 @@ export class VitestAdapter implements RunnerAdapter {
     const { cwd } = options;
     this.activePlan = plan;
     this.activeCwd = cwd;
+    this.cliFallbackBin = null;
+    this.cliFallbackConfigPath = null;
 
-    const specs = await this.bootVitest(plan, cwd);
+    let specs: TestSpecification[];
+    try {
+      specs = await this.bootVitest(plan, cwd);
+    } catch (bootErr) {
+      // Automatically fall back to local Vitest 1.x/2.x CLI schemata runner when Vitest 3+ Node API is unavailable
+      if (findLocalVitestBin(cwd)) {
+        return this.runLegacyCliBaseline(plan, cwd, startMs);
+      }
+      throw bootErr;
+    }
     const vitest = this.vitest!;
 
     if (specs.length === 0) {
@@ -402,6 +619,10 @@ export class VitestAdapter implements RunnerAdapter {
     }
     if (coveringTests.length === 0) {
       return { mutant, status: 'NO_COVERAGE', coveringTests: [], durationMs: 0 };
+    }
+
+    if (this.cliFallbackBin && this.cliFallbackConfigPath) {
+      return this.runLegacyCliMutant(mutant, coveringTests, options);
     }
 
     // Lazily reboot warm Vitest instance if a previous mutant wedged the worker via timeout
