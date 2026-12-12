@@ -132,6 +132,20 @@ export function planMutantsForFile(file: {
     if (ts.isIfStatement(node)) {
       const cond = node.expression;
       const condText = compactPreview(cond.getText(sf));
+
+      // Detect single-statement early exit (`if (cond) return ...;` or `if (cond) throw ...;` with no else)
+      let soleExitStmt: ts.ReturnStatement | ts.ThrowStatement | null = null;
+      if (!node.elseStatement) {
+        if (ts.isReturnStatement(node.thenStatement) || ts.isThrowStatement(node.thenStatement)) {
+          soleExitStmt = node.thenStatement;
+        } else if (ts.isBlock(node.thenStatement) && node.thenStatement.statements.length === 1) {
+          const only = node.thenStatement.statements[0];
+          if (ts.isReturnStatement(only) || ts.isThrowStatement(only)) {
+            soleExitStmt = only;
+          }
+        }
+      }
+
       if (cond.kind !== ts.SyntaxKind.TrueKeyword && cond.kind !== ts.SyntaxKind.FalseKeyword) {
         addSite({
           node: cond,
@@ -142,40 +156,32 @@ export function planMutantsForFile(file: {
           isTopLevel,
           fixHint: `Guard \`if (${condText})\` survived being forced true — add a test where \`${condText}\` is false and assert the branch does NOT run.`,
         });
-        addSite({
-          node: cond,
-          operatorId: 'GUARD_FORCE_FALSE',
-          tier: 'CRITICAL',
-          kind: 'expr',
-          mutatedText: 'false',
-          isTopLevel,
-          fixHint: `Guard \`if (${condText})\` survived being forced false — add a test where \`${condText}\` is true and assert the guarded behavior runs.`,
-        });
-      }
-
-      if (!node.elseStatement) {
-        let earlyReturn: ts.ReturnStatement | null = null;
-        if (ts.isReturnStatement(node.thenStatement)) {
-          earlyReturn = node.thenStatement;
-        } else if (
-          ts.isBlock(node.thenStatement) &&
-          node.thenStatement.statements.length === 1 &&
-          ts.isReturnStatement(node.thenStatement.statements[0])
-        ) {
-          earlyReturn = node.thenStatement.statements[0];
-        }
-        if (earlyReturn) {
-          const retText = compactPreview(earlyReturn.getText(sf));
+        // Skip redundant GUARD_FORCE_FALSE when the if-body is solely an early return/throw
+        // (EARLY_RETURN_DROP / THROW_DROP covers the exact same skipped-exit behavior and detects NO_COVERAGE in 0ms)
+        if (!soleExitStmt) {
           addSite({
-            node: earlyReturn,
-            operatorId: 'EARLY_RETURN_DROP',
+            node: cond,
+            operatorId: 'GUARD_FORCE_FALSE',
             tier: 'CRITICAL',
-            kind: 'stmt',
-            mutatedText: '{}',
+            kind: 'expr',
+            mutatedText: 'false',
             isTopLevel,
-            fixHint: `Early exit \`${retText}\` survived removal — add a test triggering this early return and assert the returned value and skipped side effects.`,
+            fixHint: `Guard \`if (${condText})\` survived being forced false — add a test where \`${condText}\` is true and assert the guarded behavior runs.`,
           });
         }
+      }
+
+      if (soleExitStmt && ts.isReturnStatement(soleExitStmt)) {
+        const retText = compactPreview(soleExitStmt.getText(sf));
+        addSite({
+          node: soleExitStmt,
+          operatorId: 'EARLY_RETURN_DROP',
+          tier: 'CRITICAL',
+          kind: 'stmt',
+          mutatedText: '{}',
+          isTopLevel,
+          fixHint: `Early exit \`${retText}\` survived removal — add a test triggering this early return and assert the returned value and skipped side effects.`,
+        });
       }
     }
 
@@ -205,19 +211,24 @@ export function planMutantsForFile(file: {
     }
 
     if (ts.isCatchClause(node) && node.block.statements.length > 0) {
-      const firstStmt = node.block.statements[0];
-      const lastStmt = node.block.statements[node.block.statements.length - 1];
-      addSite({
-        node: node.block,
-        start: firstStmt.getStart(sf),
-        end: lastStmt.getEnd(),
-        operatorId: 'CATCH_SWALLOW',
-        tier: 'CRITICAL',
-        kind: 'stmt',
-        mutatedText: '{}',
-        isTopLevel,
-        fixHint: `Swallowing error handler inside \`catch\` left tests green — add a test forcing the try block to fail and assert error handling/recovery.`,
-      });
+      // Skip redundant CATCH_SWALLOW when the catch block contains only a single throw (covered by THROW_DROP)
+      const isSingleThrow =
+        node.block.statements.length === 1 && ts.isThrowStatement(node.block.statements[0]);
+      if (!isSingleThrow) {
+        const firstStmt = node.block.statements[0];
+        const lastStmt = node.block.statements[node.block.statements.length - 1];
+        addSite({
+          node: node.block,
+          start: firstStmt.getStart(sf),
+          end: lastStmt.getEnd(),
+          operatorId: 'CATCH_SWALLOW',
+          tier: 'CRITICAL',
+          kind: 'stmt',
+          mutatedText: '{}',
+          isTopLevel,
+          fixHint: `Swallowing error handler inside \`catch\` left tests green — add a test forcing the try block to fail and assert error handling/recovery.`,
+        });
+      }
     }
 
     if (ts.isBinaryExpression(node)) {
@@ -278,16 +289,20 @@ export function planMutantsForFile(file: {
     }
 
     if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
-      const operand = node.operand.getText(sf);
-      addSite({
-        node,
-        operatorId: 'LOGICAL_OR_RETURN_FLIP',
-        tier: 'HIGH',
-        kind: 'expr',
-        mutatedText: operand,
-        isTopLevel,
-        fixHint: `Negation \`!${operand}\` survived removal — verify both truthy and falsy cases of \`${operand}\`.`,
-      });
+      // Skip redundant `!cond -> cond` when directly inside an `if (!cond)` (already tested by GUARD_FORCE_TRUE/FALSE)
+      const isDirectIfCond = ts.isIfStatement(node.parent) && node.parent.expression === node;
+      if (!isDirectIfCond) {
+        const operand = node.operand.getText(sf);
+        addSite({
+          node,
+          operatorId: 'LOGICAL_OR_RETURN_FLIP',
+          tier: 'HIGH',
+          kind: 'expr',
+          mutatedText: operand,
+          isTopLevel,
+          fixHint: `Negation \`!${operand}\` survived removal — verify both truthy and falsy cases of \`${operand}\`.`,
+        });
+      }
     }
 
     if (ts.isReturnStatement(node) && node.expression) {

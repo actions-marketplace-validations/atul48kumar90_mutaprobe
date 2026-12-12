@@ -1,11 +1,14 @@
 import { describe, it, expect } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runClaudeStopHook, runInit } from '../src/cli.js';
 import { handleMcpRequest } from '../src/mcp.js';
 import { EXIT_CODES } from '../src/types.js';
+
+const CLI_DIST = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../dist/cli.js');
 
 function makeTempGitRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mutaprobe-int-'));
@@ -93,6 +96,44 @@ describe('integrations (Stop hook, MCP server, init)', () => {
       expect(mcp.mcpServers.mutaprobe.args).toEqual(['-y', 'mutaprobe', 'mcp']);
       expect(fs.existsSync(path.join(dir, '.agents/skills/mutaprobe/SKILL.md'))).toBe(true);
       expect(fs.existsSync(path.join(dir, '.github/workflows/mutaprobe.yml'))).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('spawns compiled CLI for audit (--format json) and live Content-Length MCP stdio framing', () => {
+    if (!fs.existsSync(CLI_DIST)) return;
+    const dir = makeTempGitRepo();
+    try {
+      fs.writeFileSync(
+        path.join(dir, 'sample.test.ts'),
+        `it('cheated', () => {\n  // expect(1).toBe(2);\n  try { throw new Error('x'); } catch {}\n  expect(true).toBe(true);\n});\n`,
+      );
+
+      const cliRes = spawnSync('node', [CLI_DIST, 'audit', '--format', 'json'], {
+        cwd: dir,
+        encoding: 'utf8',
+        timeout: 10000,
+      });
+      expect(cliRes.status).toBe(EXIT_CODES.FAIL);
+      const parsed = JSON.parse(cliRes.stdout);
+      const rules = parsed.theaterFindings.map((f: any) => f.ruleId);
+      expect(rules).toContain('COMMENTED_OUT_ASSERTION');
+      expect(rules).toContain('SWALLOWED_ERROR_IN_TEST');
+      expect(rules).toContain('TAUTOLOGY_ASSERTION');
+
+      // Test Content-Length framed JSON-RPC over real stdio process
+      const payload = JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/list' });
+      const framed = `Content-Length: ${Buffer.byteLength(payload, 'utf8')}\r\n\r\n${payload}`;
+      const mcpRes = spawnSync('node', [CLI_DIST, 'mcp'], {
+        cwd: dir,
+        input: framed,
+        encoding: 'utf8',
+        timeout: 10000,
+      });
+      expect(mcpRes.stdout).toContain('Content-Length:');
+      expect(mcpRes.stdout).toContain('"audit_tests"');
+      expect(mcpRes.stdout).toContain('"verify_diff"');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -22,6 +22,9 @@ describe('mutant-planner & schemata-emitter', () => {
       `  if (!user.isAdmin) {`,
       `    throw new Error('denied');`,
       `  }`,
+      `  if (price > 1000) {`,
+      `    repo.audit(price);`,
+      `  }`,
       `  if (price < 0) return false;`,
       `  try {`,
       `    await repo.save(price);`,
@@ -170,5 +173,63 @@ describe('mutant-planner & schemata-emitter', () => {
     const emitted = emitSchemataForFile('/repo/src/age.js', 'src/age.js', code, mutants);
     expect(emitted.code).not.toContain('as any');
     expect(emitted.code).not.toContain(': number');
+  });
+
+  it('deduplicates equivalent mutant pairs on single-exit guards, single-throw catches, and if (!x)', () => {
+    const code = [
+      `export function f(ok: boolean, x: number) {`,
+      `  if (!ok) return 0;`,
+      `  if (x < 0) { throw new Error('neg'); }`,
+      `  try { return x; } catch (e) { throw new Error('wrap'); }`,
+      `}`,
+      `export const inv = (flag: boolean) => !flag;`,
+    ].join('\n');
+
+    const mutants = planMutantsForFile({
+      absPath: '/repo/src/dedup.ts',
+      relPath: 'src/dedup.ts',
+      content: code,
+      addedLines: allLines(code),
+    });
+
+    // No redundant GUARD_FORCE_FALSE on single-statement early return/throw
+    expect(mutants.filter((m) => m.operatorId === 'GUARD_FORCE_FALSE')).toHaveLength(0);
+    // No redundant CATCH_SWALLOW when catch only throws
+    expect(mutants.filter((m) => m.operatorId === 'CATCH_SWALLOW')).toHaveLength(0);
+    // No redundant `!ok -> ok` inside `if (!ok)`, but `!flag` outside `if` IS kept
+    const negFlips = mutants.filter((m) => m.operatorId === 'LOGICAL_OR_RETURN_FLIP');
+    expect(negFlips.map((m) => m.originalText)).toEqual(['!flag']);
+  });
+
+  it('breaks synchronous infinite loops in milliseconds via __MP_HIT_LIMIT__', () => {
+    const code = [
+      `export function countdown(n: number): number {`,
+      `  let i = n;`,
+      `  while (i > 0) {`,
+      `    if (i > 0) { i -= 1; }`,
+      `  }`,
+      `  return i;`,
+      `}`,
+    ].join('\n');
+
+    const mutants = planMutantsForFile({
+      absPath: '/repo/src/loop.ts',
+      relPath: 'src/loop.ts',
+      content: code,
+      addedLines: allLines(code),
+    });
+    const guardFalse = mutants.find((m) => m.operatorId === 'GUARD_FORCE_FALSE')!;
+    const emitted = emitSchemataForFile('/repo/src/loop.ts', 'src/loop.ts', code, mutants);
+    const mod = evalTranspiledModule(emitted.code);
+
+    (globalThis as any).__MP_M__ = guardFalse.id;
+    (globalThis as any).__MP_LIM__ = 500;
+    (globalThis as any).__MP_C__ = 0;
+
+    expect(() => mod.countdown(5)).toThrow('__MP_HIT_LIMIT__');
+
+    delete (globalThis as any).__MP_M__;
+    delete (globalThis as any).__MP_LIM__;
+    delete (globalThis as any).__MP_C__;
   });
 });

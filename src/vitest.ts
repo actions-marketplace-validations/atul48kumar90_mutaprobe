@@ -53,7 +53,7 @@ export async function detectVitest(cwd: string): Promise<boolean> {
   return false;
 }
 
-function prefersForksPool(cwd: string): boolean {
+export function prefersForksPool(cwd: string): boolean {
   for (const file of ['vitest.config.ts', 'vitest.config.mts', 'vitest.config.js', 'vitest.config.mjs']) {
     const p = path.join(cwd, file);
     if (!fs.existsSync(p)) continue;

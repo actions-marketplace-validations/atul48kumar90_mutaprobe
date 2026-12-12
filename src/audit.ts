@@ -15,8 +15,18 @@ const WEAK_MATCHERS = new Set([
   'toBeNull',
   'toBeInstanceOf',
 ]);
+const MOCK_ONLY_MATCHERS = new Set([
+  'toHaveBeenCalled',
+  'toHaveBeenCalledTimes',
+  'toHaveBeenCalledWith',
+  'toHaveBeenLastCalledWith',
+  'toHaveBeenNthCalledWith',
+  'toHaveReturned',
+  'toHaveReturnedTimes',
+]);
 const HELPER_ASSERT_RE = /^(assert|expect|verify|check)/i;
 const ASSERT_LINE_RE = /\b(expect\s*\(|assert\s*[.(]|expectTypeOf\s*\()/g;
+const COMMENTED_ASSERT_RE = /^\s*(\/\/|\/\*)\s*(await\s+)?(expect\s*\(|assert\s*[.(])/;
 
 function normalizeModuleStem(specifier: string): string {
   const base = path.posix.basename(specifier.replace(/\\/g, '/'));
@@ -100,6 +110,23 @@ export function auditTestFile(file: {
     }
   }
 
+  const contentLines = content.split(/\r?\n/);
+
+  // Rule: COMMENTED_OUT_ASSERTION (added comment lines hiding expect/assert calls)
+  for (const ln of [...addedLines].sort((a, b) => a - b)) {
+    const rawLine = contentLines[ln - 1] ?? '';
+    if (COMMENTED_ASSERT_RE.test(rawLine)) {
+      findings.push({
+        ruleId: 'COMMENTED_OUT_ASSERTION',
+        tier: 'CRITICAL',
+        file: relPath,
+        line: ln,
+        message: 'Commented-out assertion added in diff — restore or fix the underlying behavior instead of silencing the check.',
+        snippet: rawLine.trim().slice(0, 100),
+      });
+    }
+  }
+
   if (removedLines.length > 0) {
     let removedAsserts = 0;
     for (const line of removedLines) {
@@ -109,7 +136,6 @@ export function auditTestFile(file: {
       if (matches) removedAsserts += matches.length;
     }
     if (removedAsserts > 0) {
-      const contentLines = content.split(/\r?\n/);
       let addedAsserts = 0;
       for (const ln of addedLines) {
         const text = (contentLines[ln - 1] ?? '').trim();
@@ -136,6 +162,30 @@ export function auditTestFile(file: {
     const expectCalls: ExpectCallInfo[] = [];
 
     function walkBody(node: ts.Node): void {
+      if (ts.isCatchClause(node)) {
+        const catchLine = getLine(sf, node.getStart(sf));
+        const stmts = node.block.statements;
+        const isEmptyOrLogOnly =
+          stmts.length === 0 ||
+          stmts.every(
+            (st) =>
+              ts.isExpressionStatement(st) &&
+              ts.isCallExpression(st.expression) &&
+              ts.isPropertyAccessExpression(st.expression.expression) &&
+              ts.isIdentifier(st.expression.expression.expression) &&
+              st.expression.expression.expression.text === 'console',
+          );
+        if (isEmptyOrLogOnly && rangeTouchesAddedLines(sf, node, addedLines)) {
+          findings.push({
+            ruleId: 'SWALLOWED_ERROR_IN_TEST',
+            tier: 'CRITICAL',
+            file: relPath,
+            line: catchLine,
+            message: 'Empty/log-only catch block inside test swallows thrown errors so the test passes even when code throws.',
+          });
+        }
+      }
+
       if (ts.isCallExpression(node)) {
         const expectInfo = parseExpectChain(sf, node);
         if (expectInfo) {
@@ -212,6 +262,17 @@ export function auditTestFile(file: {
           line: testLine,
           message: 'Test only asserts existence/non-throw (e.g. toBeDefined, not.toThrow) without checking concrete values or behavior.',
         });
+      } else {
+        const allMockOnly = expectCalls.every((c) => Boolean(c.matcherName && MOCK_ONLY_MATCHERS.has(c.matcherName)));
+        if (allMockOnly) {
+          findings.push({
+            ruleId: 'MOCK_ONLY_ASSERTION',
+            tier: 'HIGH',
+            file: relPath,
+            line: testLine,
+            message: 'Test only checks mock call assertions (toHaveBeenCalled*) without asserting return values or real state changes.',
+          });
+        }
       }
     }
   }

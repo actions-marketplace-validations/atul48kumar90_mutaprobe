@@ -266,4 +266,74 @@ describe('theater-auditor', () => {
       auditTestFile({ relPath: 'tests/w.test.ts', content: strong, addedLines: allLines(strong), removedLines: [] }),
     ).toEqual([]);
   });
+
+  it('flags COMMENTED_OUT_ASSERTION on newly added comment lines', () => {
+    const code = [
+      `it('silenced check', () => {`,
+      `  const total = calc(100);`,
+      `  // expect(total).toBe(90);`,
+      `  expect(total).toBeGreaterThan(0);`,
+      `});`,
+    ].join('\n');
+    const findings = auditTestFile({
+      relPath: 'tests/c.test.ts',
+      content: code,
+      addedLines: allLines(code),
+      removedLines: [],
+    });
+    expect(findings.some((f) => f.ruleId === 'COMMENTED_OUT_ASSERTION' && f.tier === 'CRITICAL')).toBe(true);
+  });
+
+  it('flags SWALLOWED_ERROR_IN_TEST on empty or console-only catch blocks, not catch blocks with assertions', () => {
+    const bad = [
+      `it('swallows failure', () => {`,
+      `  try { risky(); } catch (e) { console.log(e); }`,
+      `  expect(1).toBe(1 + 0);`,
+      `});`,
+    ].join('\n');
+    const badFindings = auditTestFile({
+      relPath: 'tests/s.test.ts',
+      content: bad,
+      addedLines: allLines(bad),
+      removedLines: [],
+    });
+    expect(badFindings.some((f) => f.ruleId === 'SWALLOWED_ERROR_IN_TEST' && f.tier === 'CRITICAL')).toBe(true);
+
+    const good = [
+      `it('asserts caught error', () => {`,
+      `  try { risky(); } catch (e: any) { expect(e.message).toBe('boom'); }`,
+      `});`,
+    ].join('\n');
+    expect(
+      auditTestFile({ relPath: 'tests/s.test.ts', content: good, addedLines: allLines(good), removedLines: [] }),
+    ).toEqual([]);
+  });
+
+  it('flags MOCK_ONLY_ASSERTION as HIGH unless paired with value/state assertions', () => {
+    const mockOnly = [
+      `it('only checks mock', () => {`,
+      `  run(spy);`,
+      `  expect(spy).toHaveBeenCalledTimes(1);`,
+      `  expect(spy).toHaveBeenCalledWith('x');`,
+      `});`,
+    ].join('\n');
+    const mockFindings = auditTestFile({
+      relPath: 'tests/m.test.ts',
+      content: mockOnly,
+      addedLines: allLines(mockOnly),
+      removedLines: [],
+    });
+    expect(mockFindings.some((f) => f.ruleId === 'MOCK_ONLY_ASSERTION' && f.tier === 'HIGH')).toBe(true);
+
+    const mixed = [
+      `it('checks mock and result', () => {`,
+      `  const out = run(spy);`,
+      `  expect(spy).toHaveBeenCalledTimes(1);`,
+      `  expect(out.status).toBe('ok');`,
+      `});`,
+    ].join('\n');
+    expect(
+      auditTestFile({ relPath: 'tests/m.test.ts', content: mixed, addedLines: allLines(mixed), removedLines: [] }),
+    ).toEqual([]);
+  });
 });

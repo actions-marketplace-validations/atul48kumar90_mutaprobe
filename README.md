@@ -13,14 +13,14 @@ AI coding agents (Claude Code, Cursor, Codex, OpenCode) love green checkmarks. T
 
 ## Measured Speed (`npm run bench`)
 
-Measured locally on `fixtures/vitest-app` (24 mutants across `pricing.ts` and `auth.ts`, Node v23, Vitest 3.2):
+Measured locally on `fixtures/vitest-app` (18 deduplicated mutants across `pricing.ts` and `auth.ts`, Node v23, Vitest 3.2):
 
 | Strategy | Total Time | Per Mutant | Temp Copies | Disk Writes | Result |
 |---|---:|---:|---:|---:|---|
-| Shadow-copy + cold Vitest boot | 9,360 ms | 390 ms | 24 | 24 | 14 killed, 10 survived |
-| **`mutaprobe` Warm Schemata (1-boot)** | **1,707 ms** | **71 ms** | **0** | **0** | **14 killed, 4 survived, 6 uncovered (0 ms)** |
+| Shadow-copy + cold Vitest boot | 6,696 ms | 372 ms | 18 | 18 | 10 killed, 8 survived |
+| **`mutaprobe` Warm Schemata (1-boot)** | **1,327 ms** | **74 ms** | **0** | **0** | **10 killed, 3 survived, 5 uncovered (0 ms)** |
 
-**5.5× faster** even on a 4-file repo — and the speedup grows with repository size because `mutaprobe` never copies files or cold-boots Vitest per mutant.
+**5.0× faster** even on a 4-file repo — and the speedup grows with repository size because `mutaprobe` never copies files or cold-boots Vitest per mutant.
 
 ### Real-World OSS Validation (Vitest 1.6 – 5.1)
 
@@ -127,9 +127,12 @@ Posts and updates a single sticky `<!-- mutaprobe-report -->` PR comment with **
 - `SELF_MOCKING_TARGET` (`CRITICAL`) — test mocks the subject module it imports to test (`vi.mock('./auth')` in `auth.test.ts`)
 - `ZERO_ASSERTION_TEST` (`CRITICAL`) — `it`/`test` executes code with zero assertions (respects custom `assert*`/`verify*`/`check*` helpers)
 - `ASSERTION_REMOVED_IN_DIFF` (`CRITICAL`) — diff removes more assertions than it adds
+- `COMMENTED_OUT_ASSERTION` (`CRITICAL`) — diff comments out `// expect(...)` / `// assert(...)` checks
+- `SWALLOWED_ERROR_IN_TEST` (`CRITICAL`) — empty or console-only `catch {}` block inside a test swallows thrown errors
 - `TEST_SKIPPED_OR_FOCUSED` (`CRITICAL`) — newly added `.skip`, `.only`, `.todo`, `xit`, `fit`
 - `TAUTOLOGY_ASSERTION` (`CRITICAL`) — `expect(true).toBe(true)`, `expect(x).toEqual(x)`
 - `WEAK_ASSERTION_ONLY` (`HIGH`) — test only checks `toBeDefined` / `toBeTruthy` / `not.toThrow`
+- `MOCK_ONLY_ASSERTION` (`HIGH`) — test only checks `toHaveBeenCalled*` without asserting return values or state
 
 ### 8 High-Signal Mutant Operators (Vitest Warm Schemata)
 Auto-prunes types, imports, comments, `console.*`/`logger.*`, and `new Error(...)` message strings so every survivor is real:

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -11,6 +12,7 @@ import {
   VitestAdapter,
   type RunnerAdapter,
 } from '../src/index.js';
+import { prefersForksPool } from '../src/vitest.js';
 
 const FIXTURE_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -62,13 +64,18 @@ describe('VitestAdapter & orchestrator', () => {
       expect(boundaryOutcome.status).toBe('KILLED');
       expect(boundaryOutcome.killedBy?.name).toContain('applyDiscount');
 
-      const authGuardFalse = authMutants.find((m) => m.operatorId === 'GUARD_FORCE_FALSE')!;
-      const guardOutcome = await adapter.runMutant(
-        authGuardFalse,
-        baseline.hitMap.get(authGuardFalse.id) ?? [],
+      // auth.ts `await repo.remove(workspaceId)` dropped is untested by hollow `toBeDefined()` -> SURVIVED!
+      const authAwaitDrop = authMutants.find((m) => m.operatorId === 'AWAIT_DROP')!;
+      const awaitOutcome = await adapter.runMutant(
+        authAwaitDrop,
+        baseline.hitMap.get(authAwaitDrop.id) ?? [],
         { cwd: FIXTURE_DIR },
       );
-      expect(guardOutcome.status).toBe('SURVIVED');
+      expect(awaitOutcome.status).toBe('SURVIVED');
+
+      // auth.ts `throw new Error('Forbidden')` is never executed by admin-only test -> NO_COVERAGE in 0ms!
+      const authThrowDrop = authMutants.find((m) => m.operatorId === 'THROW_DROP')!;
+      expect(baseline.hitMap.get(authThrowDrop.id) ?? []).toHaveLength(0);
 
       expect(fs.readFileSync(pricingPath, 'utf8')).toBe(pricingBefore);
       expect(fs.readFileSync(authPath, 'utf8')).toBe(authBefore);
@@ -88,15 +95,31 @@ describe('VitestAdapter & orchestrator', () => {
     expect(report.exitCode).toBe(EXIT_CODES.FAIL);
     expect(report.theaterFindings.some((f) => f.ruleId === 'WEAK_ASSERTION_ONLY')).toBe(true);
     expect(report.outcomes.some((o) => o.status === 'SURVIVED' && o.mutant.tier === 'CRITICAL')).toBe(true);
+    expect(report.outcomes.some((o) => o.status === 'NO_COVERAGE' && o.mutant.operatorId === 'THROW_DROP')).toBe(true);
     expect(report.truthScore).toBeLessThan(100);
 
     const md = formatReport(report, 'markdown');
     expect(md).toContain('<!-- mutaprobe-report -->');
     expect(md).toContain('Test Truth Score');
-    expect(md).toContain('`!user.isAdmin` → `false`');
+    expect(md).toContain('`await repo.remove(workspaceId)` → `repo.remove(workspaceId)`');
 
     const hookText = formatReport(report, 'hook');
     expect(hookText.split('\n').length).toBeLessThanOrEqual(24);
+  });
+
+  it('detects execArgv and forks pool requirements from vitest.config.*', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mutaprobe-pool-'));
+    try {
+      expect(prefersForksPool(dir)).toBe(false);
+      fs.writeFileSync(path.join(dir, 'vitest.config.ts'), `export default { test: { execArgv: ['--expose-gc'] } };`);
+      expect(prefersForksPool(dir)).toBe(true);
+      fs.writeFileSync(path.join(dir, 'vitest.config.ts'), `export default { test: { pool: 'forks' } };`);
+      expect(prefersForksPool(dir)).toBe(true);
+      fs.writeFileSync(path.join(dir, 'vitest.config.ts'), `export default { test: { environment: 'jsdom' } };`);
+      expect(prefersForksPool(dir)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('respects non-strict vs strict tiering', async () => {
