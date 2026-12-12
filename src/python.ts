@@ -48,8 +48,10 @@ export function resolvePythonBin(cwd?: string): string | null {
     }
   }
   if (process.env.VIRTUAL_ENV) {
-    const venvPy = path.join(process.env.VIRTUAL_ENV, 'bin', 'python');
-    if (fs.existsSync(venvPy)) return venvPy;
+    for (const rel of [path.join('bin', 'python'), path.join('Scripts', 'python.exe')]) {
+      const venvPy = path.join(process.env.VIRTUAL_ENV, rel);
+      if (fs.existsSync(venvPy)) return venvPy;
+    }
   }
   if (cachedPythonBin !== undefined) return cachedPythonBin;
   for (const bin of ['python3', 'python']) {
@@ -67,7 +69,8 @@ export function resolvePythonBin(cwd?: string): string | null {
 
 export function hasPytest(pythonBin: string, cwd: string): boolean {
   try {
-    execFileSync(pythonBin, ['-c', 'import pytest'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Use -I (isolated mode) so a malicious pytest.py in the target repo root can never execute
+    execFileSync(pythonBin, ['-I', '-c', 'import pytest'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     return true;
   } catch {
     return false;
@@ -85,9 +88,12 @@ export function detectPythonTests(cwd: string): boolean {
   return discoverPythonTestFiles(cwd).length > 0;
 }
 
+const PY_RUNNABLE_TEST_RE = /(^|\/)(test_[^/]+\.py|[^/]+_test\.py)$/;
+
 export function discoverPythonTestFiles(cwd: string): string[] {
   const ignorePatterns = loadIgnorePatterns(cwd);
-  const found: string[] = [];
+  const strictFound: string[] = [];
+  const fallbackFound: string[] = [];
 
   function walk(dir: string): void {
     let entries: fs.Dirent[];
@@ -104,13 +110,14 @@ export function discoverPythonTestFiles(cwd: string): string[] {
       if (entry.isDirectory()) {
         walk(abs);
       } else if (entry.isFile() && rel.endsWith('.py') && isTestFile(rel)) {
-        found.push(rel);
+        if (PY_RUNNABLE_TEST_RE.test(rel)) strictFound.push(rel);
+        else fallbackFound.push(rel);
       }
     }
   }
 
   walk(cwd);
-  return found.sort();
+  return (strictFound.length > 0 ? strictFound : fallbackFound).sort();
 }
 
 const PY_AST_HELPER = String.raw`
@@ -162,11 +169,12 @@ if mode == "audit":
 
     # Removed assertions & weakened assertions
     assert_re = re.compile(r"\b(assert\b|self\.assert\w+\(|pytest\.raises\()")
-    strong_re = re.compile(r"(==|!=|<=|>=|self\.assertEqual|self\.assertDictEqual|self\.assertListEqual|self\.assertRaisesRegex|pytest\.raises\([^)]*match=)")
+    strong_re = re.compile(r"(==|!=|<=|>=|<|>|\bin\b|\bis\s+(True|False)\b|self\.assert(Equal|NotEqual|AlmostEqual|In|NotIn|DictEqual|ListEqual|SetEqual|Regex|Raises|RaisesRegex)|pytest\.raises\([^)]*match=)")
     weak_re = re.compile(r"(assert\s+\w+\s+is\s+not\s+None|self\.assertIsNotNone\(|assert\s+bool\()")
     if removed_lines:
         rem_count = 0
         rem_strong = 0
+        rem_weak = 0
         for rl in removed_lines:
             t = rl.strip()
             if t.startswith("#"):
@@ -174,6 +182,8 @@ if mode == "audit":
             rem_count += len(assert_re.findall(t))
             if assert_re.search(t) and strong_re.search(t):
                 rem_strong += 1
+            if weak_re.search(t):
+                rem_weak += 1
         if rem_count > 0:
             add_count = 0
             add_strong = 0
@@ -196,7 +206,7 @@ if mode == "audit":
                     "line": first_ln,
                     "message": f"Diff removed {rem_count} assertion(s) and only added {add_count} — verify existing tests were not weakened to get green.",
                 })
-            elif rem_strong > add_strong and add_weak > 0:
+            elif rem_strong > add_strong and add_weak > rem_weak:
                 findings.append({
                     "ruleId": "ASSERTION_WEAKENED_IN_DIFF",
                     "tier": "CRITICAL",
@@ -358,7 +368,15 @@ if mode == "audit":
                     "message": "Test only checks mock call assertions (assert_called*) without asserting return values or real state changes.",
                 })
 
-    print(json.dumps(findings))
+    # Deduplicate (ruleId, line) so @pytest.mark.skip(...) isn't reported twice
+    seen_keys = set()
+    deduped = []
+    for f in findings:
+        k = (f["ruleId"], f["line"])
+        if k not in seen_keys:
+            seen_keys.add(k)
+            deduped.append(f)
+    print(json.dumps(deduped))
     sys.exit(0)
 
 if mode == "plan":
@@ -388,6 +406,8 @@ if mode == "plan":
             return
         if not orig_text.strip() or orig_text == mut_text:
             return
+        end_ln = getattr(node, "end_lineno", ln) or ln
+        end_col = (getattr(node, "end_col_offset", col - 1) or 0) + 1
         sites.append({
             "id": 0,
             "operatorId": op_id,
@@ -397,8 +417,8 @@ if mode == "plan":
             "relPath": rel_path,
             "line": ln,
             "column": col,
-            "start": getattr(node, "lineno", 0),
-            "end": getattr(node, "end_lineno", ln) or ln,
+            "start": end_ln,
+            "end": end_col,
             "originalText": orig_text,
             "mutatedText": mut_text,
             "isTopLevel": top_level,
@@ -525,11 +545,18 @@ if mode == "emit":
 
     tree = ast.parse(content, filename=rel_path)
 
-    # Index mutants by (line, col, operatorId)
+    # Index mutants by (line, col, end_line, end_col, operatorId) so nested compound expressions never collide
     by_key = {}
     for m in mutants:
-        key = (m["line"], m["column"], m["operatorId"])
+        key = (m["line"], m["column"], m["endLine"], m["endColumn"], m["operatorId"])
         by_key.setdefault(key, []).append(m)
+
+    def node_span(n):
+        ln = getattr(n, "lineno", 0)
+        col = getattr(n, "col_offset", 0) + 1
+        end_ln = getattr(n, "end_lineno", ln) or ln
+        end_col = (getattr(n, "end_col_offset", col - 1) or 0) + 1
+        return (ln, col, end_ln, end_col)
 
     def make_hit_call(*ids):
         return ast.Call(
@@ -574,49 +601,44 @@ if mode == "emit":
 
     class SchemataTransformer(ast.NodeTransformer):
         def visit_If(self, node):
-            ln = getattr(node.test, "lineno", 0)
-            col = getattr(node.test, "col_offset", 0) + 1
+            span = node_span(node.test)
             self.generic_visit(node)
             pairs = []
-            for m in by_key.get((ln, col, "GUARD_FORCE_TRUE"), []):
+            for m in by_key.get((*span, "GUARD_FORCE_TRUE"), []):
                 pairs.append((m["id"], ast.Constant(value=True)))
-            for m in by_key.get((ln, col, "GUARD_FORCE_FALSE"), []):
+            for m in by_key.get((*span, "GUARD_FORCE_FALSE"), []):
                 pairs.append((m["id"], ast.Constant(value=False)))
             if pairs:
                 node.test = wrap_expr(node.test, pairs)
             return node
 
         def visit_Return(self, node):
-            ln = getattr(node, "lineno", 0)
-            col = getattr(node, "col_offset", 0) + 1
-            val_ln = getattr(node.value, "lineno", 0) if node.value is not None else 0
-            val_col = (getattr(node.value, "col_offset", 0) + 1) if node.value is not None else 0
+            span = node_span(node)
+            val_span = node_span(node.value) if node.value is not None else (0, 0, 0, 0)
             is_bool_ret = isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool)
             bool_val = node.value.value if is_bool_ret else None
             self.generic_visit(node)
             if is_bool_ret:
-                ms = by_key.get((val_ln, val_col, "LOGICAL_OR_RETURN_FLIP"), [])
+                ms = by_key.get((*val_span, "LOGICAL_OR_RETURN_FLIP"), [])
                 if ms:
                     node.value = wrap_expr(node.value, [(ms[0]["id"], ast.Constant(value=not bool_val))])
-            ms = by_key.get((ln, col, "EARLY_RETURN_DROP"), [])
+            ms = by_key.get((*span, "EARLY_RETURN_DROP"), [])
             if ms:
                 return wrap_stmt(node, ms[0]["id"])
             return node
 
         def visit_Raise(self, node):
-            ln = getattr(node, "lineno", 0)
-            col = getattr(node, "col_offset", 0) + 1
+            span = node_span(node)
             self.generic_visit(node)
-            ms = by_key.get((ln, col, "THROW_DROP"), [])
+            ms = by_key.get((*span, "THROW_DROP"), [])
             if ms:
                 return wrap_stmt(node, ms[0]["id"])
             return node
 
         def visit_ExceptHandler(self, node):
-            ln = getattr(node, "lineno", 0)
-            col = getattr(node, "col_offset", 0) + 1
+            span = node_span(node)
             self.generic_visit(node)
-            ms = by_key.get((ln, col, "CATCH_SWALLOW"), [])
+            ms = by_key.get((*span, "CATCH_SWALLOW"), [])
             if ms and node.body:
                 mid = ms[0]["id"]
                 node.body = [
@@ -634,20 +656,18 @@ if mode == "emit":
             return node
 
         def visit_Await(self, node):
-            ln = getattr(node, "lineno", 0)
-            col = getattr(node, "col_offset", 0) + 1
+            span = node_span(node)
             self.generic_visit(node)
-            ms = by_key.get((ln, col, "AWAIT_DROP"), [])
+            ms = by_key.get((*span, "AWAIT_DROP"), [])
             if ms:
                 return wrap_expr(node, [(ms[0]["id"], node.value)])
             return node
 
         def visit_Compare(self, node):
-            ln = getattr(node, "lineno", 0)
-            col = getattr(node, "col_offset", 0) + 1
+            span = node_span(node)
             self.generic_visit(node)
             if len(node.ops) == 1 and len(node.comparators) == 1:
-                ms = by_key.get((ln, col, "BOUNDARY_SHIFT"), []) + by_key.get((ln, col, "EQUALITY_FLIP"), [])
+                ms = by_key.get((*span, "BOUNDARY_SHIFT"), []) + by_key.get((*span, "EQUALITY_FLIP"), [])
                 if ms:
                     op_flip = {
                         ast.Lt: ast.LtE(), ast.LtE: ast.Lt(), ast.Gt: ast.GtE(), ast.GtE: ast.Gt(),
@@ -660,11 +680,10 @@ if mode == "emit":
             return node
 
         def visit_BoolOp(self, node):
-            ln = getattr(node, "lineno", 0)
-            col = getattr(node, "col_offset", 0) + 1
+            span = node_span(node)
             self.generic_visit(node)
             if len(node.values) == 2:
-                ms = by_key.get((ln, col, "LOGICAL_OR_RETURN_FLIP"), [])
+                ms = by_key.get((*span, "LOGICAL_OR_RETURN_FLIP"), [])
                 if ms:
                     new_op = ast.Or() if isinstance(node.op, ast.And) else ast.And()
                     mut = ast.BoolOp(op=new_op, values=node.values)
@@ -672,10 +691,9 @@ if mode == "emit":
             return node
 
         def visit_IfExp(self, node):
-            ln = getattr(node, "lineno", 0)
-            col = getattr(node, "col_offset", 0) + 1
+            span = node_span(node)
             self.generic_visit(node)
-            ms = by_key.get((ln, col, "TERNARY_BRANCH_FLIP"), [])
+            ms = by_key.get((*span, "TERNARY_BRANCH_FLIP"), [])
             if ms:
                 mut = ast.IfExp(test=node.test, body=node.orelse, orelse=node.body)
                 return wrap_expr(node, [(ms[0]["id"], mut)])
@@ -685,15 +703,26 @@ if mode == "emit":
     ast.fix_missing_locations(transformed)
 
     header = """
+import atexit as _mp_atexit
 import os as _mp_os
 __MP_M__ = int(_mp_os.environ.get('MUTAPROBE_ACTIVE_ID', '0') or '0')
 _mp_hits_file = _mp_os.environ.get('MUTAPROBE_HITS_FILE', '')
 _mp_hits = set()
 _mp_c = 0
-_mp_lim = 50000
+_mp_bc = 0
+_mp_lim = int(_mp_os.environ.get('MUTAPROBE_HIT_LIMIT', '50000') or '50000')
+def _mp_flush_bc():
+    if __MP_M__ == 0 and _mp_hits_file and _mp_bc > 0:
+        try:
+            with open(_mp_hits_file, 'a', encoding='utf-8') as _f:
+                _f.write(f'COUNT:{_mp_bc}\\n')
+        except Exception:
+            pass
+_mp_atexit.register(_mp_flush_bc)
 def __MP_H__(*ids):
-    global _mp_c
+    global _mp_c, _mp_bc
     if __MP_M__ == 0:
+        _mp_bc += 1
         for i in ids:
             if i not in _mp_hits:
                 _mp_hits.add(i)
@@ -726,7 +755,8 @@ function runPyHelper<T>(payload: Record<string, unknown>, cwd?: string): T | nul
   const py = resolvePythonBin(cwd);
   if (!py) return null;
   try {
-    const out = execFileSync(py, ['-c', PY_AST_HELPER], {
+    // Use -I (isolated mode) so CWD/PYTHONPATH can never shadow stdlib modules (ast/json/os/re/sys) during static audit
+    const out = execFileSync(py, ['-I', '-c', PY_AST_HELPER], {
       cwd,
       input: JSON.stringify(payload),
       encoding: 'utf8',
@@ -744,6 +774,7 @@ export function auditPythonTestFile(file: {
   content: string;
   addedLines: Set<number>;
   removedLines: string[];
+  cwd?: string;
 }): TheaterFinding[] {
   const raw = runPyHelper<Array<{
     ruleId: TheaterRuleId;
@@ -752,13 +783,16 @@ export function auditPythonTestFile(file: {
     line: number;
     message: string;
     snippet?: string;
-  }>>({
-    mode: 'audit',
-    relPath: file.relPath,
-    content: file.content,
-    addedLines: [...file.addedLines],
-    removedLines: file.removedLines,
-  });
+  }>>(
+    {
+      mode: 'audit',
+      relPath: file.relPath,
+      content: file.content,
+      addedLines: [...file.addedLines],
+      removedLines: file.removedLines,
+    },
+    file.cwd,
+  );
   return raw ?? [];
 }
 
@@ -767,6 +801,7 @@ export function planPythonMutantsForFile(file: {
   relPath: string;
   content: string;
   addedLines: Set<number>;
+  cwd?: string;
 }): MutantSite[] {
   const raw = runPyHelper<Array<{
     id: number;
@@ -783,19 +818,24 @@ export function planPythonMutantsForFile(file: {
     mutatedText: string;
     isTopLevel: boolean;
     fixHint: string;
-  }>>({
-    mode: 'plan',
-    absPath: file.absPath,
-    relPath: file.relPath,
-    content: file.content,
-    addedLines: [...file.addedLines],
-  });
+  }>>(
+    {
+      mode: 'plan',
+      absPath: file.absPath,
+      relPath: file.relPath,
+      content: file.content,
+      addedLines: [...file.addedLines],
+    },
+    file.cwd,
+  );
   if (!raw) return [];
   raw.sort(
     (a, b) =>
       a.relPath.localeCompare(b.relPath) ||
       a.line - b.line ||
       a.column - b.column ||
+      a.start - b.start ||
+      a.end - b.end ||
       a.operatorId.localeCompare(b.operatorId),
   );
   return raw.map((s, idx) => ({ ...s, id: idx + 1 }));
@@ -806,21 +846,27 @@ export function emitPythonSchemataForFile(
   relPath: string,
   content: string,
   mutants: MutantSite[],
+  cwd?: string,
 ): SchemataFileResult {
   if (mutants.length === 0) {
     return { absPath, relPath, code: content, map: '', mutantIds: [] };
   }
-  const res = runPyHelper<{ code: string }>({
-    mode: 'emit',
-    relPath,
-    content,
-    mutants: mutants.map((m) => ({
-      id: m.id,
-      line: m.line,
-      column: m.column,
-      operatorId: m.operatorId,
-    })),
-  });
+  const res = runPyHelper<{ code: string }>(
+    {
+      mode: 'emit',
+      relPath,
+      content,
+      mutants: mutants.map((m) => ({
+        id: m.id,
+        line: m.line,
+        column: m.column,
+        endLine: m.start,
+        endColumn: m.end,
+        operatorId: m.operatorId,
+      })),
+    },
+    cwd,
+  );
   return {
     absPath,
     relPath,
@@ -830,24 +876,33 @@ export function emitPythonSchemataForFile(
   };
 }
 
-function readHitsFile(hitsFile: string): number[] {
-  if (!fs.existsSync(hitsFile)) return [];
+function readHitsFile(hitsFile: string): { ids: number[]; maxCount: number } {
+  if (!fs.existsSync(hitsFile)) return { ids: [], maxCount: 0 };
   try {
     const ids = new Set<number>();
-    for (const line of fs.readFileSync(hitsFile, 'utf8').split(/\r?\n/)) {
-      const n = Number(line.trim());
+    let maxCount = 0;
+    for (const rawLine of fs.readFileSync(hitsFile, 'utf8').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.startsWith('COUNT:')) {
+        const c = Number(line.slice(6));
+        if (Number.isFinite(c) && c > maxCount) maxCount = c;
+        continue;
+      }
+      const n = Number(line);
       if (Number.isInteger(n) && n > 0) ids.add(n);
     }
-    return [...ids];
+    return { ids: [...ids], maxCount };
   } catch {
-    return [];
+    return { ids: [], maxCount: 0 };
   }
 }
 
 const PY_RUNNER_BOOTSTRAP = String.raw`
+import asyncio
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import os
 import sys
@@ -885,7 +940,12 @@ class _MutaprobeFinder(importlib.abc.MetaPathFinder):
             code = _plan.get(real) or _plan.get(spec.origin)
             if code is not None:
                 loader = _MutaprobeLoader(fullname, spec.origin, code)
-                return importlib.util.spec_from_loader(fullname, loader, origin=spec.origin)
+                return importlib.util.spec_from_file_location(
+                    fullname,
+                    spec.origin,
+                    loader=loader,
+                    submodule_search_locations=spec.submodule_search_locations,
+                )
         return None
 
 sys.meta_path.insert(0, _MutaprobeFinder())
@@ -902,13 +962,21 @@ else:
     loader = unittest.TestLoader()
     test_abs = os.path.abspath(test_file)
     test_dir = os.path.dirname(test_abs)
-    top_dir = _cwd if os.path.exists(os.path.join(test_dir, "__init__.py")) else test_dir
+    # Walk upward through contiguous __init__.py directories to compute valid top_level_dir
+    pkg_dir = test_dir
+    top_dir = test_dir
+    while os.path.exists(os.path.join(pkg_dir, "__init__.py")):
+        parent = os.path.dirname(pkg_dir)
+        if parent == pkg_dir:
+            break
+        top_dir = parent
+        pkg_dir = parent
     suite = loader.discover(start_dir=test_dir, pattern=os.path.basename(test_abs), top_level_dir=top_dir)
     if suite.countTestCases() > 0:
         runner = unittest.TextTestRunner(verbosity=0, failfast=bail)
         res = runner.run(suite)
         sys.exit(0 if res.wasSuccessful() else 1)
-    spec = importlib.util.spec_from_file_location("_mp_test_mod", os.path.abspath(test_file))
+    spec = importlib.util.spec_from_file_location("_mp_test_mod", test_abs)
     if spec is None or spec.loader is None:
         sys.exit(1)
     mod = importlib.util.module_from_spec(spec)
@@ -916,8 +984,12 @@ else:
     failed = 0
     for name in sorted(dir(mod)):
         if name.startswith("test_") and callable(getattr(mod, name)):
+            fn = getattr(mod, name)
             try:
-                getattr(mod, name)()
+                if inspect.iscoroutinefunction(fn):
+                    asyncio.run(fn())
+                else:
+                    fn()
             except Exception:
                 failed += 1
                 if bail:
@@ -935,6 +1007,7 @@ export class PythonTestAdapter implements RunnerAdapter {
   private engine: 'pytest' | 'unittest' = 'unittest';
   private testFiles: string[] = [];
   private baselineFileDurations = new Map<string, number>();
+  private maxBaselineHits = 0;
 
   async detect(cwd: string): Promise<boolean> {
     return Boolean(resolvePythonBin(cwd)) && detectPythonTests(cwd);
@@ -977,6 +1050,7 @@ export class PythonTestAdapter implements RunnerAdapter {
     const hitMap = new Map<number, TestRef[]>();
     const testDurationsMs = new Map<string, number>();
     const timeoutMs = Math.max(30_000, options.minTimeoutMs ?? 30_000);
+    this.maxBaselineHits = 0;
 
     const runs = await mapWithConcurrency(this.testFiles, this.concurrency, async (relFile, i) => {
       const hitsFile = path.join(this.tmpDir!, `hits-${i}.log`);
@@ -993,7 +1067,9 @@ export class PythonTestAdapter implements RunnerAdapter {
     for (const { relFile, hitsFile, res } of runs) {
       this.baselineFileDurations.set(relFile, res.durationMs);
       testDurationsMs.set(relFile, res.durationMs);
-      if (res.exitCode !== 0 || res.timedOut) {
+      // Pytest exit code 5 means "no tests collected" (e.g. a helper module) — do not fail baseline on it
+      const pytestNoTests = this.engine === 'pytest' && res.exitCode === 5;
+      if ((res.exitCode !== 0 && !pytestNoTests) || res.timedOut) {
         const msg = (res.stderr || res.stdout).trim();
         return {
           ok: false,
@@ -1003,7 +1079,9 @@ export class PythonTestAdapter implements RunnerAdapter {
           errorMessage: msg || `Baseline Python test file "${relFile}" failed with exit ${res.exitCode}.`,
         };
       }
-      for (const id of readHitsFile(hitsFile)) {
+      const { ids, maxCount } = readHitsFile(hitsFile);
+      if (maxCount > this.maxBaselineHits) this.maxBaselineHits = maxCount;
+      for (const id of ids) {
         const list = hitMap.get(id) ?? [];
         list.push({ file: relFile, name: relFile });
         hitMap.set(id, list);
@@ -1034,6 +1112,7 @@ export class PythonTestAdapter implements RunnerAdapter {
     );
     const multiplier = options.timeoutMultiplier ?? 5;
     const minTimeout = options.minTimeoutMs ?? 2_000;
+    const hitLimit = String(Math.max(50000, this.maxBaselineHits * 5));
 
     for (const relFile of uniqueFiles) {
       const baseMs = this.baselineFileDurations.get(relFile) ?? 250;
@@ -1042,7 +1121,7 @@ export class PythonTestAdapter implements RunnerAdapter {
         command: this.pythonBin,
         args: ['-B', this.runnerPath, this.planPath, this.engine, '1', relFile],
         cwd: options.cwd,
-        env: { MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '' },
+        env: { MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '', MUTAPROBE_HIT_LIMIT: hitLimit },
         timeoutMs,
       });
       if (res.timedOut || /__MP_HIT_LIMIT__/.test(res.stderr + res.stdout)) {

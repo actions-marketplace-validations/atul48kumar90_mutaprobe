@@ -9,6 +9,7 @@ import {
   emitPythonSchemataForFile,
   formatReport,
   formatSarif,
+  isIgnoredPath,
   MutantCache,
   partitionDiffByWorkspace,
   planMutantsForFile,
@@ -18,6 +19,7 @@ import {
   runCheck,
   writeBaselineSnapshot,
 } from '../src/index.js';
+import { resolveContainedPath } from '../src/exec.js';
 import { handleMcpRequest } from '../src/mcp.js';
 
 const tmpDirs: string[] = [];
@@ -660,5 +662,159 @@ describe('v0.3.0 CLI & MCP New Options', () => {
     expect(cache.get('__proto__', dummyMutant, [])).toBeNull();
     expect(cache.get('bad', dummyMutant, [])).toBeNull();
     expect(cache.get('ok', dummyMutant, [])?.status).toBe('KILLED');
+  });
+});
+
+describe('v0.3.0 Security & Bugbot Deep Audit Regressions', () => {
+  it('completes catastrophic-backtracking glob patterns in linear time (ReDoS-proof)', () => {
+    const evilPattern = '*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b';
+    const target = `${'a'.repeat(80)}c`;
+    const t0 = performance.now();
+    const matched = isIgnoredPath(target, [evilPattern]);
+    const elapsed = performance.now() - t0;
+    expect(matched).toBe(false);
+    expect(elapsed).toBeLessThan(50);
+  });
+
+  it('rejects symlink traversal in resolveContainedPath while allowing dot-dot filename inside root', () => {
+    const base = makeTempDir('mutaprobe-base-');
+    const outside = makeTempDir('mutaprobe-out-');
+    const secretFile = path.join(outside, 'secret.json');
+    fs.writeFileSync(secretFile, '{"version":1,"truthScore":100}');
+    const linkPath = path.join(base, 'escape.json');
+    fs.symlinkSync(secretFile, linkPath);
+
+    expect(resolveContainedPath(base, 'escape.json')).toBeNull();
+    expect(resolveContainedPath(base, '..baseline.json')).toBe(path.join(fs.realpathSync(base), '..baseline.json'));
+  });
+
+  it('isolates Python static audit with -I so malicious ast.py in repo root never executes', () => {
+    if (!resolvePythonBin()) return;
+    const dir = makeTempDir('mutaprobe-py-iso-');
+    const marker = path.join(dir, 'PWNED');
+    fs.writeFileSync(path.join(dir, 'ast.py'), `open(${JSON.stringify(marker)}, "w").write("pwned")\n`);
+    const findings = auditPythonTestFile({
+      relPath: 'tests/test_sample.py',
+      content: 'def test_empty():\n    x = 1\n',
+      addedLines: new Set([1, 2]),
+      removedLines: [],
+      cwd: dir,
+    });
+    expect(fs.existsSync(marker)).toBe(false);
+    expect(findings.some((f) => f.ruleId === 'ZERO_ASSERTION_TEST')).toBe(true);
+  });
+
+  it('maps nested Python BoolOp expressions 1:1 to distinct mutant IDs without dropping mutants', () => {
+    if (!resolvePythonBin()) return;
+    const code = 'def check(a, b, c):\n    return (a and b) or c\n';
+    const planned = planPythonMutantsForFile({
+      absPath: '/repo/logic.py',
+      relPath: 'logic.py',
+      content: code,
+      addedLines: new Set([1, 2]),
+    });
+    const boolOps = planned.filter((m) => m.operatorId === 'LOGICAL_OR_RETURN_FLIP');
+    expect(boolOps).toHaveLength(2);
+    const schemata = emitPythonSchemataForFile('/repo/logic.py', 'logic.py', code, planned);
+    expect(schemata.code).toContain(`__MP_H__(${boolOps[0].id})`);
+    expect(schemata.code).toContain(`__MP_H__(${boolOps[1].id})`);
+  });
+
+  it('preserves optional-chaining short-circuiting and ?. operator in ARRAY_METHOD_FLIP mutants', () => {
+    const code = [
+      'export function countValid(items?: number[]) {',
+      '  const n = items?.filter((x) => x > 0).length ?? 0;',
+      '  const ok = items?.some((x) => x > 0);',
+      '  return ok ? n : 0;',
+      '}',
+    ].join('\n');
+    const sites = planMutantsForFile({
+      absPath: '/repo/src/opt.ts',
+      relPath: 'src/opt.ts',
+      content: code,
+      addedLines: new Set([1, 2, 3, 4, 5]),
+    });
+    // Continued optional chain `items?.filter(...).length` must NOT mutate inner `.filter`
+    expect(sites.some((s) => s.line === 2 && s.operatorId === 'ARRAY_METHOD_FLIP')).toBe(false);
+    // Standalone optional call `items?.some(...)` MUST preserve `?.` in mutatedText
+    const someMut = sites.find((s) => s.line === 3 && s.operatorId === 'ARRAY_METHOD_FLIP');
+    expect(someMut?.mutatedText).toContain('?.every(');
+  });
+
+  it('avoids false positives on expect(() => { expect(...).toBe(...) }).not.toThrow() and empty array stubs', () => {
+    const content = [
+      "import { it, expect, vi } from 'vitest';",
+      "it('checks nested expect inside not.toThrow', () => {",
+      '  expect(() => { expect(compute(2)).toBe(4); }).not.toThrow();',
+      '});',
+      "it('handles empty stub list', async () => {",
+      '  vi.mocked(repo.list).mockResolvedValue([]);',
+      '  expect(await getActive()).toEqual([]);',
+      '});',
+    ].join('\n');
+    const findings = auditTestFile({
+      relPath: 'tests/clean.test.ts',
+      content,
+      addedLines: new Set([1, 2, 3, 4, 5, 6, 7, 8]),
+      removedLines: [],
+    });
+    expect(findings).toHaveLength(0);
+  });
+
+  it('percent-encodes SARIF 2.1.0 URIs for bracketed route paths and distinguishes NO_COVERAGE wording', () => {
+    const sarif = JSON.parse(
+      formatSarif({
+        verdict: 'FAIL',
+        exitCode: 1,
+        truthScore: 0,
+        mode: 'working',
+        filesScanned: 1,
+        mutantsGenerated: 1,
+        mutantsTested: 0,
+        elapsedMs: 10,
+        theaterFindings: [],
+        outcomes: [
+          {
+            mutant: {
+              id: 1,
+              operatorId: 'THROW_DROP',
+              tier: 'CRITICAL',
+              kind: 'stmt',
+              absPath: '/repo/app/users/[id]/page.tsx',
+              relPath: 'app/users/[id]/page.tsx',
+              line: 5,
+              column: 3,
+              start: 10,
+              end: 20,
+              originalText: 'throw e;',
+              mutatedText: '{}',
+              isTopLevel: false,
+              fixHint: 'Add test.',
+            },
+            status: 'NO_COVERAGE',
+            coveringTests: [],
+            durationMs: 0,
+          },
+        ],
+        summary: { killed: 0, timeout: 0, survived: 0, noCoverage: 1, inconclusive: 0, criticalBlocking: 1 },
+      }),
+    );
+    expect(sarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri).toBe(
+      'app/users/%5Bid%5D/page.tsx',
+    );
+    expect(sarif.runs[0].results[0].message.text).toContain('[NO_COVERAGE] Mutant uncovered');
+  });
+
+  it('rejects invalid MCP verify_diff arguments (ratchet without baseline, invalid runner) with -32602', async () => {
+    const r1 = await handleMcpRequest(
+      { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'verify_diff', arguments: { ratchet: true } } },
+      process.cwd(),
+    );
+    expect(r1?.error?.code).toBe(-32602);
+    const r2 = await handleMcpRequest(
+      { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'verify_diff', arguments: { runner: 'mocha' } } },
+      process.cwd(),
+    );
+    expect(r2?.error?.code).toBe(-32602);
   });
 });

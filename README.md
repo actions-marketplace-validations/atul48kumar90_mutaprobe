@@ -27,45 +27,40 @@ Measured locally on `fixtures/vitest-app` (18 deduplicated mutants across `prici
 
 **5.0× faster** even on a 4-file repo — and the speedup grows with repository size because `mutaprobe` never copies files or cold-boots Vitest per mutant.
 
-### Real-World OSS Validation (Vitest 1.6 – 5.1, Node `node:test`, Bun, Jest)
+### Real-World OSS Validation (50 Repos: Vitest 1.6 – 5.1, Node, Bun, Jest 30, Python)
 
-Tested across 20+ open-source repositories spanning Vitest 1–5, React/jsdom, Vite macro plugins, AST parsers, `node:test`, `bun test`, and Jest:
+End-to-end verified across **50 open-source repositories** spanning Vitest 1–5, React/jsdom, Vite macro plugins, AST parsers, `node:test`, `bun test`, Jest 30, Python `unittest`/`pytest`, Tape, AVA, and uvu (including SARIF 2.1.0, baseline ratchet, incremental `.git/mutaprobe-cache.json` cache hits, and zero disk writes):
 
-| Repository | Ecosystem / Vitest | Result | Time |
+| Repository | Ecosystem / Runner | Result | Cold → Cached |
 |---|---|---|---:|
-| `unjs/defu` | TS · Vitest 4.1 | 21/25 killed (84%) — caught untested `__proto__` guard | 1.8 s |
-| `unjs/ufo` | TS · Vitest 4.x | 18/19 killed (94%) | 2.5 s |
-| `unjs/pathe` | TS · Vitest 4.1 | 22/25 killed (88%) | 4.6 s |
-| `unjs/scule` | TS · Vitest 1.6 (auto-fallback) | 22/25 killed (88%) | 2.1 s |
-| `unjs/destr` | TS · Vitest 3.2 | 22/25 killed (88%) | 2.1 s |
-| `unjs/cookie-es` | TS · Vitest 4.x | 20/20 killed (100%) | 1.8 s |
-| `unjs/knitwork` | TS · Vitest 4.x | 11/11 killed (100%) | 1.1 s |
-| `unjs/ohash` | TS · Vitest 4.x | 12/20 killed (60%) | 1.8 s |
-| `unjs/radix3` | TS · 1.2 MB router suite | 15/15 killed (100%) | 44.6 s |
-| `antfu/utils` | TS · Vitest 4.x | 9/15 killed (60%) | 1.3 s |
-| `antfu/local-pkg` | TS · `unplugin-quansync` macro plugin | 1/15 killed (10 survived, 4 uncovered) | 4.9 s |
-| `pmndrs/zustand` | React + jsdom · Vitest 5.1 + aliases | 10/15 killed (66%) | 7.1 s |
-| `unjs/mlly` | TS · ESM analyzer | 12/15 killed (80%) | 1.8 s |
-| `unjs/confbox` | TS · YAML parser | 3/3 killed (100%) | 0.6 s |
-| `unjs/unctx` | TS · Oxc transform | 9/15 killed (60%) | 1.8 s |
-| `unjs/hookable` | TS · Hook engine | 12/15 killed (80%) | 3.0 s |
-| `unjs/consola` | TS · Logger | 0/15 killed (13 uncovered) | 2.3 s |
-| `jshttp/content-type` | TS · Vitest 5.1 | 8/8 killed (100%) | 0.8 s |
-| `fastify/avvio` | JS (CJS) · `node:test` | 8/8 killed (100%) | 2.1 s |
-| `fastify/fast-content-type-parse` | JS · `node:test` | 8/8 killed (100%) | 1.9 s |
-| `elysiajs/elysia-jwt` | TS · `bun test` | 6/8 killed (75%) | 0.3 s |
-| `gvergnaud/ts-pattern` | TS · Jest 30 (`ts-jest`) | 7/8 killed (87%) | 23.6 s |
-| `SuperchupuDev/tinyglobby` | `node:test` (`mutaprobe audit`) | 0 theater findings | 13 ms |
+| `unjs/defu` | TS · Vitest 4.x | 6/8 killed (75%) — caught untested `__proto__` guard | 1.6 s → 597 ms |
+| `unjs/ufo` | TS · Vitest 4.x | 8/8 killed (100%) | 4.7 s → 1.4 s |
+| `unjs/scule` | TS · Vitest 1.6 (auto-fallback) | 6/8 killed (75%) | 5.4 s → 1.4 s |
+| `ianstormtaylor/superstruct` | TS · Vitest 2.x (global CLI fallback) | 6/8 killed (75%) | 10.5 s → 4.4 s |
+| `immerjs/immer` | TS · Vitest 3.2 + Vite 6 | 6/6 killed (100%) | 9.0 s → 6.6 s |
+| `pmndrs/zustand` | React + jsdom · Vitest 5.1 | 8/8 killed (100%) | 13.6 s → 6.4 s |
+| `jshttp/content-type` | TS · Vitest 5.1 | 8/8 killed (100%) | 1.1 s → 303 ms |
+| `ai/nanoid` | JS (ESM) · `node:test` | 8/8 killed (100%) | 3.3 s → 1.0 s |
+| `fastify/fastify-cookie` | JS (CJS) · `node:test` | 8/8 killed (100%) | 1.7 s → 790 ms |
+| `fastify/fast-content-type-parse` | JS · `node:test` | 8/8 killed (100%) | 1.5 s → 531 ms |
+| `elysiajs/elysia-jwt` | TS · `bun test` | 6/8 killed (75%) | 486 ms → 152 ms |
+| `elysiajs/elysia-bearer` | TS · `bun test` | 4/6 killed (66%) | 369 ms → 129 ms |
+| `gvergnaud/ts-pattern` | TS · Jest 30 (warm transform cache) | 7/8 killed (87%) | 7.9 s (3.0× faster) |
+| `more-itertools/more-itertools` | Python · `unittest` (0 disk writes) | 6/8 killed (75%) | 33.8 s → 4.2 s |
+| `tartley/colorama` | Python · `unittest` (relative imports) | 2/2 killed (100%) | 538 ms → 255 ms |
+| `pallets/markupsafe` | Python · `mutaprobe audit` | 0 theater findings | 41 ms |
+| `pallets/itsdangerous` | Python · `mutaprobe audit` | 0 theater findings | 38 ms |
+| `lukeed/klona` | JS · uvu (`mutaprobe audit`) | 0 theater findings | 5 ms |
 
 ---
 
 ## Quickstart
 
 ```bash
-# Run static test-theater audit + warm Mutant Schemata (Vitest, Node, Bun, Jest) on your current git diff
+# Run static test-theater audit + warm Mutant Schemata (Vitest, Node, Bun, Jest, Python) on your current git diff
 npx mutaprobe check
 
-# Run <100ms runner-agnostic static test-theater audit only (works on any TS/JS test runner)
+# Run <100ms runner-agnostic static test-theater audit only (works on any TS/JS or Python test runner)
 npx mutaprobe audit
 
 # One-command setup for Claude Code Stop hook, cross-harness SKILL.md, MCP config, and GitHub Action
@@ -133,7 +128,7 @@ npx mutaprobe init --mcp
 ```
 Exposes **only 2 lean tools** (minimal context token footprint):
 - `audit_tests` — `<100ms` static AST theater check
-- `verify_diff` — diff-scoped Mutant Schemata (auto-detects Vitest, Node, Bun, Jest) + inline deterministic repair hints
+- `verify_diff` — diff-scoped Mutant Schemata (auto-detects Vitest, Node, Bun, Jest, Python, and monorepos) + incremental cache + targeted repair hints
 
 ### 3. Cross-Harness Agent Skill
 ```bash

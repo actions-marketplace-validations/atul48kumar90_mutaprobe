@@ -32,7 +32,7 @@ const SNAPSHOT_MATCHERS = new Set([
   'toThrowErrorMatchingSnapshot',
   'toThrowErrorMatchingInlineSnapshot',
 ]);
-const TRIVIAL_STUB_VALUES = new Set(['true', 'false', 'null', 'undefined', '0', '1', '-1', "''", '""', '``']);
+const TRIVIAL_STUB_VALUES = new Set(['true', 'false', 'null', 'undefined', '0', '1', '-1', "''", '""', '``', '[]', '{}']);
 const MOCK_STUB_METHODS = new Set([
   'mockReturnValue',
   'mockReturnValueOnce',
@@ -40,7 +40,7 @@ const MOCK_STUB_METHODS = new Set([
   'mockResolvedValueOnce',
 ]);
 const STRONG_ASSERT_LINE_RE =
-  /\.(toBe|toEqual|toStrictEqual|toMatchObject|toContain|toContainEqual|toHaveLength|toMatch)\s*\(|\.(toThrow|toThrowError)\s*\(\s*[^)\s]|\bassert\.(strictEqual|deepStrictEqual|deepEqual|equal|match|throws|rejects)\s*\(/g;
+  /\.(toBe|toEqual|toStrictEqual|toMatchObject|toContain|toContainEqual|toHaveLength|toMatch|toBeGreaterThan|toBeGreaterThanOrEqual|toBeLessThan|toBeLessThanOrEqual|toBeCloseTo|toHaveProperty)\s*\(|\.(toThrow|toThrowError)\s*\(\s*[^)\s]|\bassert\.(strictEqual|deepStrictEqual|deepEqual|equal|match|throws|rejects)\s*\(/g;
 const WEAK_ASSERT_LINE_RE =
   /\.(toBeDefined|toBeTruthy|toBeFalsy|toBeUndefined|toBeNull)\s*\(\s*\)|\.not\.toThrow\s*\(\s*\)|(?<!\.not)\.toThrow\s*\(\s*\)/g;
 const HELPER_ASSERT_RE = /^(assert|expect|verify|check)/i;
@@ -103,6 +103,7 @@ function normalizeExprText(sf: ts.SourceFile, node: ts.Node): string {
 interface ExpectCallInfo {
   line: number;
   subjectText: string;
+  subjectArgNode: ts.Expression;
   matcherName?: string;
   matcherArgText?: string;
   isNegated: boolean;
@@ -131,6 +132,7 @@ function parseExpectChain(sf: ts.SourceFile, call: ts.CallExpression): ExpectCal
     return {
       line: getLine(sf, call.getStart(sf)),
       subjectText: normalizeExprText(sf, curr.arguments[0]),
+      subjectArgNode: curr.arguments[0],
       matcherName,
       matcherArgText: call.arguments.length >= 1 ? normalizeExprText(sf, call.arguments[0]) : undefined,
       isNegated,
@@ -144,6 +146,7 @@ export function auditTestFile(file: {
   content: string;
   addedLines: Set<number>;
   removedLines: string[];
+  cwd?: string;
 }): TheaterFinding[] {
   const { relPath, content, addedLines, removedLines } = file;
   if (isPythonFile(relPath)) {
@@ -317,6 +320,9 @@ export function auditTestFile(file: {
               snippet: node.getText(sf),
             });
           }
+          // Walk callback/argument bodies inside expect(() => { ... }) and matcher arguments
+          walkBody(expectInfo.subjectArgNode);
+          for (const arg of node.arguments) walkBody(arg);
           return;
         }
 
@@ -419,8 +425,12 @@ export function auditTestFile(file: {
             message: 'Test only uses snapshot assertions (toMatchSnapshot*) without verifying concrete behavioral expectations.',
           });
         } else if (mockStubbedValues.size > 0) {
+          const hasNegatedMockGuard = expectCalls.some(
+            (c) => c.isNegated && Boolean(c.matcherName && MOCK_ONLY_MATCHERS.has(c.matcherName)),
+          );
           const nonMockCalls = expectCalls.filter((c) => !(c.matcherName && MOCK_ONLY_MATCHERS.has(c.matcherName)));
           const allEcho =
+            !hasNegatedMockGuard &&
             nonMockCalls.length > 0 &&
             nonMockCalls.every(
               (c) =>
@@ -529,7 +539,7 @@ export function auditTestFile(file: {
   return findings;
 }
 
-export async function auditTestFiles(spans: FileDiffSpan[]): Promise<TheaterFinding[]> {
+export async function auditTestFiles(spans: FileDiffSpan[], cwd?: string): Promise<TheaterFinding[]> {
   const all: TheaterFinding[] = [];
   for (const span of spans) {
     if (!fs.existsSync(span.absPath)) continue;
@@ -540,6 +550,7 @@ export async function auditTestFiles(spans: FileDiffSpan[]): Promise<TheaterFind
         content,
         addedLines: span.addedLines,
         removedLines: span.removedLines,
+        cwd,
       }),
     );
   }

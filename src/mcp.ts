@@ -82,11 +82,22 @@ export async function handleMcpRequest(
   if (req.method === 'tools/list') return { jsonrpc: '2.0', id: req.id, result: { tools: TOOLS } };
 
   if (req.method === 'tools/call') {
-    const params = req.params ?? {};
+    const rawParams = req.params;
+    if (rawParams !== undefined && (typeof rawParams !== 'object' || rawParams === null || Array.isArray(rawParams))) {
+      return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid params: expected object.' } };
+    }
+    const params = (rawParams ?? {}) as Record<string, unknown>;
     const name = String(params.name ?? '');
-    const args = (params.arguments ?? {}) as Record<string, unknown>;
-    const mode = args.base ? 'range' : args.staged ? 'staged' : 'working';
-    const baseRef = typeof args.base === 'string' ? args.base : undefined;
+    const rawArgs = params.arguments;
+    if (rawArgs !== undefined && (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))) {
+      return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid arguments: expected object.' } };
+    }
+    const args = (rawArgs ?? {}) as Record<string, unknown>;
+    if (args.base !== undefined && typeof args.base !== 'string') {
+      return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid base: expected string.' } };
+    }
+    const baseRef = typeof args.base === 'string' && args.base.trim() ? args.base : undefined;
+    const mode = baseRef ? 'range' : args.staged ? 'staged' : 'working';
     const strict = Boolean(args.strict);
     const ignore = Array.isArray(args.ignore)
       ? args.ignore.filter((v): v is string => typeof v === 'string' && v.length <= 256).slice(0, 50)
@@ -106,35 +117,74 @@ export async function handleMcpRequest(
     }
 
     if (name === 'verify_diff') {
-      const maxMutants =
-        typeof args.maxMutants === 'number' &&
-        Number.isInteger(args.maxMutants) &&
-        args.maxMutants >= 0 &&
-        args.maxMutants <= 10_000
-          ? args.maxMutants
-          : 30;
-      const rawRunner = typeof args.runner === 'string' ? args.runner : 'auto';
-      const runner = (
-        ['auto', 'vitest', 'node', 'bun', 'jest', 'python', 'pytest'].includes(rawRunner) ? rawRunner : 'auto'
-      ) as 'auto' | 'vitest' | 'node' | 'bun' | 'jest' | 'python' | 'pytest';
+      let maxMutants = 30;
+      if (args.maxMutants !== undefined) {
+        if (
+          typeof args.maxMutants !== 'number' ||
+          !Number.isInteger(args.maxMutants) ||
+          args.maxMutants < 0 ||
+          args.maxMutants > 10_000
+        ) {
+          return {
+            jsonrpc: '2.0',
+            id: req.id,
+            error: { code: -32602, message: 'Invalid maxMutants: expected integer 0..10000.' },
+          };
+        }
+        maxMutants = args.maxMutants;
+      }
+      const VALID_RUNNERS = ['auto', 'vitest', 'node', 'bun', 'jest', 'python', 'pytest'] as const;
+      let runner: (typeof VALID_RUNNERS)[number] = 'auto';
+      if (args.runner !== undefined) {
+        if (typeof args.runner !== 'string' || !VALID_RUNNERS.includes(args.runner as any)) {
+          return {
+            jsonrpc: '2.0',
+            id: req.id,
+            error: { code: -32602, message: `Invalid runner: expected one of ${VALID_RUNNERS.join(', ')}.` },
+          };
+        }
+        runner = args.runner as (typeof VALID_RUNNERS)[number];
+      }
       const noCache = Boolean(args.noCache);
-      const rawBaseline = typeof args.baseline === 'string' ? args.baseline : undefined;
-      if (rawBaseline !== undefined && !resolveContainedPath(cwd, rawBaseline)) {
+      let baselinePath: string | undefined;
+      if (args.baseline !== undefined) {
+        if (typeof args.baseline !== 'string') {
+          return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid baseline: expected string.' } };
+        }
+        const contained = resolveContainedPath(cwd, args.baseline);
+        if (!contained) {
+          return {
+            jsonrpc: '2.0',
+            id: req.id,
+            error: { code: -32602, message: 'Invalid baseline path: must stay within workspace root.' },
+          };
+        }
+        baselinePath = contained;
+      }
+      const ratchet = Boolean(args.ratchet);
+      if (ratchet && !baselinePath) {
         return {
           jsonrpc: '2.0',
           id: req.id,
-          error: { code: -32602, message: 'Invalid baseline path: must stay within workspace root.' },
+          error: { code: -32602, message: 'Invalid arguments: ratchet requires baseline path.' },
         };
       }
-      const baselinePath = rawBaseline;
-      const ratchet = Boolean(args.ratchet);
-      const minScore =
-        typeof args.minScore === 'number' &&
-        Number.isInteger(args.minScore) &&
-        args.minScore >= 0 &&
-        args.minScore <= 100
-          ? args.minScore
-          : undefined;
+      let minScore: number | undefined;
+      if (args.minScore !== undefined) {
+        if (
+          typeof args.minScore !== 'number' ||
+          !Number.isInteger(args.minScore) ||
+          args.minScore < 0 ||
+          args.minScore > 100
+        ) {
+          return {
+            jsonrpc: '2.0',
+            id: req.id,
+            error: { code: -32602, message: 'Invalid minScore: expected integer 0..100.' },
+          };
+        }
+        minScore = args.minScore;
+      }
       const report = await runCheck({
         cwd,
         mode,
@@ -182,29 +232,38 @@ export function startMcpServer(cwd: string): void {
   }
 
   function enqueuePayload(raw: string): void {
-    queue = queue.then(async () => {
-      const trimmed = raw.trim();
-      if (!trimmed) return;
-      let req: JsonRpcRequest;
-      try {
-        req = JSON.parse(trimmed) as JsonRpcRequest;
-      } catch {
-        writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-        return;
-      }
-      try {
-        const resp = await handleMcpRequest(req, cwd);
-        if (resp) writeMessage(resp);
-      } catch (err) {
-        if (req.id !== undefined) {
-          writeMessage({
-            jsonrpc: '2.0',
-            id: req.id,
-            error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
-          });
+    queue = queue
+      .then(async () => {
+        const trimmed = raw.trim();
+        if (!trimmed) return;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+          return;
         }
-      }
-    });
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+          return;
+        }
+        const req = parsed as JsonRpcRequest;
+        try {
+          const resp = await handleMcpRequest(req, cwd);
+          if (resp) writeMessage(resp);
+        } catch (err) {
+          if (req.id !== undefined) {
+            writeMessage({
+              jsonrpc: '2.0',
+              id: req.id,
+              error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+            });
+          }
+        }
+      })
+      .catch(() => {
+        // Never allow an unhandled rejection to permanently stall the JSON-RPC frame queue
+      });
   }
 
   process.stdin.on('data', (chunk: Buffer) => {

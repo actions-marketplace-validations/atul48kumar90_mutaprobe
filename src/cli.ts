@@ -60,7 +60,9 @@ After creating or modifying TypeScript/JavaScript or Python source files or test
 3. Re-run \`npx --no-install mutaprobe check\` until \`verdict=PASS\` before reporting done.
 `;
 
-const GHA_WORKFLOW = `name: mutaprobe
+function buildGhaWorkflow(): string {
+  const version = readPackageVersion();
+  return `name: mutaprobe
 
 on:
   pull_request:
@@ -87,17 +89,19 @@ jobs:
         env:
           GITHUB_BASE_REF: \${{ github.base_ref }}
         run: |
-          REPORT_PATH="\${RUNNER_TEMP:-/tmp}/mutaprobe-report.md"
-          npx --yes mutaprobe check --base "origin/\$GITHUB_BASE_REF" --max-mutants 0 --format markdown > "\$REPORT_PATH"
+          REPORT_PATH="\${RUNNER_TEMP:-\$(mktemp -d)}/mutaprobe-report.md"
+          echo "report_path=\$REPORT_PATH" >> "\$GITHUB_OUTPUT"
+          npx --yes mutaprobe@${version} check --base "origin/\$GITHUB_BASE_REF" --max-mutants 0 --format markdown > "\$REPORT_PATH"
           echo "exit_code=\$?" >> "\$GITHUB_OUTPUT"
           cat "\$REPORT_PATH"
       - name: Post sticky PR report
         uses: actions/github-script@v7
+        env:
+          MUTAPROBE_REPORT_PATH: \${{ steps.mutaprobe.outputs.report_path }}
         with:
           script: |
             const fs = require('fs');
-            const path = require('path');
-            const body = fs.readFileSync(path.join(process.env.RUNNER_TEMP || '/tmp', 'mutaprobe-report.md'), 'utf8');
+            const body = fs.readFileSync(process.env.MUTAPROBE_REPORT_PATH, 'utf8');
             try {
               const { data: comments } = await github.rest.issues.listComments({
                 owner: context.repo.owner,
@@ -129,6 +133,7 @@ jobs:
           MUTAPROBE_EXIT_CODE: \${{ steps.mutaprobe.outputs.exit_code }}
         run: exit "\$MUTAPROBE_EXIT_CODE"
 `;
+}
 
 export type HookAgent = 'claude' | 'cursor' | 'codex' | 'antigravity' | 'copilot';
 
@@ -323,7 +328,7 @@ export async function runInit(options: InitOptions): Promise<string[]> {
   }
 
   if (!isGlobal && (all || options.gha)) {
-    writeFileSafe(path.join(cwd, '.github', 'workflows', 'mutaprobe.yml'), GHA_WORKFLOW);
+    writeFileSafe(path.join(cwd, '.github', 'workflows', 'mutaprobe.yml'), buildGhaWorkflow());
     written.push('.github/workflows/mutaprobe.yml');
   }
 

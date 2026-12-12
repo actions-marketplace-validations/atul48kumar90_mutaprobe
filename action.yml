@@ -74,13 +74,17 @@ runs:
         if [ "$INPUT_STRICT" = "true" ]; then
           ARGS+=(--strict)
         fi
+        TMP_DIR="${RUNNER_TEMP:-$(mktemp -d)}"
         SARIF_OUT="$INPUT_SARIF_FILE"
+        if [[ "$SARIF_OUT" == *$'\n'* || "$SARIF_OUT" == *$'\r'* ]]; then
+          echo "Invalid sarif-file input: must be single-line." >&2
+          exit 4
+        fi
         if [ "$INPUT_UPLOAD_SARIF" = "true" ] && [ -z "$SARIF_OUT" ]; then
-          SARIF_OUT="${RUNNER_TEMP:-/tmp}/mutaprobe.sarif"
+          SARIF_OUT="$TMP_DIR/mutaprobe.sarif"
         fi
         if [ -n "$SARIF_OUT" ]; then
           ARGS+=(--sarif-out "$SARIF_OUT")
-          echo "sarif_path=$SARIF_OUT" >> "$GITHUB_OUTPUT"
         fi
         if [ -n "$INPUT_BASELINE_FILE" ]; then
           ARGS+=(--baseline "$INPUT_BASELINE_FILE")
@@ -92,10 +96,14 @@ runs:
           ARGS+=(--min-score "$INPUT_MIN_SCORE")
         fi
         set +e
-        REPORT_PATH="${RUNNER_TEMP:-/tmp}/mutaprobe-report.md"
+        REPORT_PATH="$TMP_DIR/mutaprobe-report.md"
         npx --yes mutaprobe@0.3.0 "${ARGS[@]}" > "$REPORT_PATH"
         CODE=$?
         set -e
+        echo "report_path=$REPORT_PATH" >> "$GITHUB_OUTPUT"
+        if [ -n "$SARIF_OUT" ] && [ -f "$SARIF_OUT" ]; then
+          echo "sarif_path=$SARIF_OUT" >> "$GITHUB_OUTPUT"
+        fi
         echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
         cat "$REPORT_PATH"
 
@@ -109,12 +117,12 @@ runs:
     - name: Post sticky PR report
       if: inputs.comment == 'true' && github.event_name == 'pull_request'
       uses: actions/github-script@v7
+      env:
+        MUTAPROBE_REPORT_PATH: ${{ steps.run.outputs.report_path }}
       with:
         script: |
           const fs = require('fs');
-          const path = require('path');
-          const reportPath = path.join(process.env.RUNNER_TEMP || '/tmp', 'mutaprobe-report.md');
-          const body = fs.readFileSync(reportPath, 'utf8');
+          const body = fs.readFileSync(process.env.MUTAPROBE_REPORT_PATH, 'utf8');
           try {
             const { data: comments } = await github.rest.issues.listComments({
               owner: context.repo.owner,

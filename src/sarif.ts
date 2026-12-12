@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { readPackageVersion } from './exec.js';
 import type { CheckReport, MutantOperatorId, Severity, TheaterRuleId } from './types.js';
 
@@ -81,7 +82,15 @@ function toSarifLevel(tier: Severity): 'error' | 'warning' {
 }
 
 function normalizeSarifUri(file: string): string {
-  return file.replace(/\\/g, '/').replace(/^\/+/, '');
+  const posix = path.posix
+    .normalize(file.replace(/\\/g, '/'))
+    .replace(/^\/+/, '')
+    .replace(/^(\.\.\/)+/, '');
+  return posix
+    .split('/')
+    .filter((seg) => seg.length > 0 && seg !== '.')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
 }
 
 function makeFingerprint(parts: string[]): string {
@@ -155,7 +164,8 @@ export function formatSarif(report: CheckReport, version = readPackageVersion())
     const targetHint = o.repairTarget?.suggestedTestFile
       ? ` Target test: ${o.repairTarget.suggestedTestFile}.`
       : '';
-    const text = `[${o.status}] Mutant survived (${compact(o.mutant.originalText)} -> ${compact(o.mutant.mutatedText)}). ${o.mutant.fixHint}${targetHint}`;
+    const statusVerb = o.status === 'NO_COVERAGE' ? 'Mutant uncovered' : 'Mutant survived';
+    const text = `[${o.status}] ${statusVerb} (${compact(o.mutant.originalText)} -> ${compact(o.mutant.mutatedText)}). ${o.mutant.fixHint}${targetHint}`;
 
     results.push({
       ruleId,

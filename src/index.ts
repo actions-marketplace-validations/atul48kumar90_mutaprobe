@@ -117,12 +117,17 @@ function makeReport(
   };
 }
 
-function hasLocalJsRunnerConfigSync(pkgDir: string): boolean {
+function hasLocalRunnerConfigSync(pkgDir: string, ecosystem: 'js' | 'python'): boolean {
+  if (ecosystem === 'python') {
+    return detectPythonTests(pkgDir);
+  }
   for (const cfg of [
     'vitest.config.ts',
     'vitest.config.mts',
     'vitest.config.js',
     'vitest.config.mjs',
+    'vite.config.ts',
+    'vite.config.mts',
     'jest.config.cjs',
     'jest.config.js',
     'jest.config.mjs',
@@ -144,14 +149,13 @@ function hasLocalJsRunnerConfigSync(pkgDir: string): boolean {
       if (pkg.jest || pkg.dependencies?.vitest || pkg.devDependencies?.vitest || pkg.dependencies?.jest || pkg.devDependencies?.jest) {
         return true;
       }
-      if (pkg.scripts?.test && /\b(vitest|jest|bun\s+test|node\b[^|&;]*--test)\b/.test(pkg.scripts.test)) {
+      if (pkg.scripts?.test && /\b(vitest|jest|bun\s+test|node\b[^|&;]*--test|borp)\b/.test(pkg.scripts.test)) {
         return true;
       }
     } catch {
       // ignore invalid package.json
     }
   }
-  if (detectPythonTests(pkgDir)) return true;
   return false;
 }
 
@@ -169,11 +173,11 @@ function buildRepairTarget(outcome: MutantOutcome, repoRoot: string, groupCwd: s
     };
   }
 
-  // Infer matching test file for NO_COVERAGE mutants
-  const rel = outcome.mutant.relPath;
-  const parsed = path.posix.parse(rel);
+  // Infer matching test file for NO_COVERAGE mutants (probing workspace groupCwd first, then repoRoot)
+  const relInGroup = normalizePosix(path.relative(groupCwd, outcome.mutant.absPath));
+  const parsed = path.posix.parse(relInGroup);
   const stem = parsed.name;
-  const candidates = isPythonFile(rel)
+  const candidates = isPythonFile(outcome.mutant.relPath)
     ? [
         `tests/test_${stem}.py`,
         `test/test_${stem}.py`,
@@ -189,10 +193,12 @@ function buildRepairTarget(outcome: MutantOutcome, repoRoot: string, groupCwd: s
         path.posix.join(parsed.dir, '__tests__', `${stem}.test${parsed.ext}`),
       ];
 
-  for (const cand of candidates) {
-    const abs = path.resolve(repoRoot, cand);
-    if (fs.existsSync(abs)) {
-      return { suggestedTestFile: normalizePosix(cand) };
+  for (const base of [groupCwd, repoRoot]) {
+    for (const cand of candidates) {
+      const abs = path.resolve(base, cand);
+      if (fs.existsSync(abs)) {
+        return { suggestedTestFile: normalizePosix(path.relative(repoRoot, abs)) };
+      }
     }
   }
   return undefined;
@@ -299,6 +305,19 @@ export async function runCheck(
   const baselineSnapshot = options.baselinePath
     ? readBaselineSnapshot(path.resolve(options.cwd, options.baselinePath))
     : null;
+  if (options.ratchet && !baselineSnapshot) {
+    return makeReport(startMs, {
+      verdict: 'CONFIG_ERROR',
+      exitCode: EXIT_CODES.CONFIG_ERROR,
+      truthScore: 0,
+      mode,
+      baseRef: options.baseRef,
+      filesScanned: 0,
+      errorMessage: options.baselinePath
+        ? `Baseline snapshot "${options.baselinePath}" not found or invalid JSON — initialize it first with --write-baseline.`
+        : '--ratchet requires --baseline <path> (initialize one with --write-baseline <path>).',
+    });
+  }
 
   let slice = options.preSliced;
   if (!slice) {
@@ -335,7 +354,7 @@ export async function runCheck(
     });
   }
 
-  const theaterFindings = await auditTestFiles(slice.testFiles);
+  const theaterFindings = await auditTestFiles(slice.testFiles, options.cwd);
 
   if (options.auditOnly || slice.sourceFiles.length === 0) {
     const preScore = computeTruthScore({
@@ -374,12 +393,12 @@ export async function runCheck(
     return report;
   }
 
-  const groups = partitionDiffByWorkspace(slice, options.cwd, hasLocalJsRunnerConfigSync).filter(
+  const groups = partitionDiffByWorkspace(slice, options.cwd, hasLocalRunnerConfigSync).filter(
     (g) => g.sourceFiles.length > 0,
   );
-  const workspaceLabels = groups.map((g) => g.label);
+  const workspaceLabels = [...new Set(groups.map((g) => g.label))];
   const fileCache = new Map<string, string>();
-  const allMutants = await planMutants(slice.sourceFiles, { maxMutants, fileCache });
+  const allMutants = await planMutants(slice.sourceFiles, { maxMutants, fileCache, cwd: options.cwd });
   if (allMutants.length === 0) {
     const preScore = computeTruthScore({
       total: 0,
@@ -416,6 +435,7 @@ export async function runCheck(
 
   const mutantCache = new MutantCache(options.cwd, Boolean(options.noCache));
   const changedSourceAbsPaths = slice.sourceFiles.map((s) => s.absPath);
+  const changedTestAbsPaths = slice.testFiles.map((t) => t.absPath);
   const allOutcomes: MutantOutcome[] = [];
   let totalCacheHits = 0;
 
@@ -426,14 +446,14 @@ export async function runCheck(
       .map((m, idx) => ({ ...m, id: idx + 1 }));
     if (groupMutants.length === 0) continue;
 
-    const plan = await buildSchemataPlan(groupMutants, fileCache);
+    const plan = await buildSchemataPlan(groupMutants, fileCache, group.cwd);
     const adapter = await selectAdapterForGroup(group.cwd, group.ecosystem, options.runner, adapterFactory);
     const groupOutcomes = new Array<MutantOutcome>(groupMutants.length);
 
     try {
       let baseline;
       try {
-        baseline = await adapter.runBaseline(plan, { cwd: group.cwd });
+        baseline = await adapter.runBaseline(plan, { cwd: group.cwd, repoRoot: options.cwd });
       } catch (err) {
         return makeReport(startMs, {
           verdict: 'CONFIG_ERROR',
@@ -463,7 +483,7 @@ export async function runCheck(
         });
       }
 
-      const toRunIndices: Array<{ idx: number; cacheKey: string }> = [];
+      const toRunIndices: Array<{ idx: number; cacheKey: string | null }> = [];
       for (let i = 0; i < groupMutants.length; i++) {
         const m = groupMutants[i];
         const covering = baseline.hitMap.get(m.id) ?? [];
@@ -477,9 +497,10 @@ export async function runCheck(
             mutant: m,
             coveringTests: covering,
             changedSourceAbsPaths,
+            changedTestAbsPaths,
             packageRoot: group.cwd,
           });
-          const cached = mutantCache.get(cacheKey, m, covering);
+          const cached = cacheKey ? mutantCache.get(cacheKey, m, covering) : null;
           if (cached) {
             totalCacheHits += 1;
             groupOutcomes[i] = cached;
@@ -489,13 +510,13 @@ export async function runCheck(
         }
       }
 
-      const executeOne = async (idx: number, cacheKey: string) => {
+      const executeOne = async (idx: number, cacheKey: string | null) => {
         const m = groupMutants[idx];
         const covering = baseline.hitMap.get(m.id)!;
-        const outcome = await adapter.runMutant(m, covering, { cwd: group.cwd });
+        const outcome = await adapter.runMutant(m, covering, { cwd: group.cwd, repoRoot: options.cwd });
         if (outcome.status === 'SURVIVED' || outcome.status === 'NO_COVERAGE') {
           outcome.repairTarget = buildRepairTarget(outcome, options.cwd, group.cwd);
-        } else if (outcome.status === 'KILLED' || outcome.status === 'KILLED_TIMEOUT') {
+        } else if (cacheKey && (outcome.status === 'KILLED' || outcome.status === 'KILLED_TIMEOUT')) {
           mutantCache.set(cacheKey, outcome);
         }
         groupOutcomes[idx] = outcome;
@@ -580,7 +601,7 @@ function compactText(text: string, maxLen = 100): string {
 }
 
 function escapeMd(text: string): string {
-  return compactText(text.replace(/\|/g, '\\|'), 100);
+  return compactText(text.replace(/\|/g, '\\|').replace(/`/g, '\\`'), 100);
 }
 
 function formatDeltaSuffix(delta?: BaselineDelta): string {
@@ -627,7 +648,7 @@ export function formatReport(report: CheckReport, format: ReportFormat): string 
       `**Verdict:** \`${report.verdict}\` · **Mode:** \`${report.mode}\`${report.baseRef ? ` (\`${report.baseRef}\`)` : ''} · **Files:** ${report.filesScanned} · **Mutants:** ${report.summary.killed + report.summary.timeout}/${report.mutantsGenerated} killed (${report.summary.survived} survived, ${report.summary.noCoverage} uncovered)${wsMeta}${cacheMeta} · **Time:** ${report.elapsedMs}ms`,
       '',
     ];
-    if (report.errorMessage) lines.push(`> **Error:** ${report.errorMessage}`, '');
+    if (report.errorMessage) lines.push(`> **Error:** ${compactText(report.errorMessage.replace(/`/g, "'"), 300)}`, '');
     if (report.theaterFindings.length > 0) {
       lines.push('### Test-Theater Findings', '| Tier | Rule | Location | Detail |', '|---|---|---|---|');
       for (const f of report.theaterFindings) {

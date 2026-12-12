@@ -146,11 +146,41 @@ function isCacheLookupFastPath(
   return false;
 }
 
+function hasUnparenthesizedOptionalChain(node: ts.Node): boolean {
+  let cur: ts.Node = node;
+  while (true) {
+    if (ts.isCallExpression(cur)) {
+      if (cur.questionDotToken) return true;
+      cur = cur.expression;
+    } else if (ts.isPropertyAccessExpression(cur)) {
+      if (cur.questionDotToken) return true;
+      cur = cur.expression;
+    } else if (ts.isElementAccessExpression(cur)) {
+      if (cur.questionDotToken) return true;
+      cur = cur.expression;
+    } else {
+      return false;
+    }
+  }
+}
+
+function isContinuedOptionalChain(node: ts.Node): boolean {
+  if (!hasUnparenthesizedOptionalChain(node)) return false;
+  const p = node.parent;
+  if (!p) return false;
+  return (
+    (ts.isPropertyAccessExpression(p) && p.expression === node) ||
+    (ts.isElementAccessExpression(p) && p.expression === node) ||
+    (ts.isCallExpression(p) && p.expression === node)
+  );
+}
+
 export function planMutantsForFile(file: {
   absPath: string;
   relPath: string;
   content: string;
   addedLines: Set<number>;
+  cwd?: string;
 }): MutantSite[] {
   const { absPath, relPath, content, addedLines } = file;
   if (isPythonFile(relPath)) {
@@ -435,9 +465,11 @@ export function planMutantsForFile(file: {
       }
     }
 
-    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !isContinuedOptionalChain(node)) {
       const receiver = node.expression.expression;
       const methodName = node.expression.name.text;
+      const accessOp = node.expression.questionDotToken ? '?.' : '.';
+      const callOp = node.questionDotToken ? '?.' : '';
       // Framework-aware async Promise operators
       if (ts.isIdentifier(receiver) && receiver.text === 'Promise' && methodName === 'all' && node.arguments.length >= 1) {
         const argsText = node.arguments.map((a) => a.getText(sf)).join(', ');
@@ -446,7 +478,7 @@ export function planMutantsForFile(file: {
           operatorId: 'ASYNC_PROMISE_DROP',
           tier: 'CRITICAL',
           kind: 'expr',
-          mutatedText: `Promise.allSettled(${argsText})`,
+          mutatedText: `Promise${accessOp}allSettled${callOp}(${argsText})`,
           isTopLevel,
           fixHint: `Mutating \`Promise.all(...)\` to \`Promise.allSettled(...)\` survived — add a test where one concurrent promise rejects and assert the rejection propagates.`,
         });
@@ -470,7 +502,7 @@ export function planMutantsForFile(file: {
           operatorId: 'ARRAY_METHOD_FLIP',
           tier: 'HIGH',
           kind: 'expr',
-          mutatedText: `${recvText}.${flipped}(${argsText})`,
+          mutatedText: `${recvText}${accessOp}${flipped}${callOp}(${argsText})`,
           isTopLevel,
           fixHint: `Flipping \`.${methodName}(...)\` to \`.${flipped}(...)\` survived — test a collection where some elements match and others do not.`,
         });
@@ -483,7 +515,7 @@ export function planMutantsForFile(file: {
             operatorId: 'ARRAY_METHOD_FLIP',
             tier: 'HIGH',
             kind: 'expr',
-            mutatedText: `${recvText}.filter(() => true)`,
+            mutatedText: `${recvText}${accessOp}filter${callOp}(() => true)`,
             isTopLevel,
             fixHint: `Bypassing \`.filter(...)\` predicate survived — add a test with items that MUST be excluded by the filter.`,
           });
@@ -577,7 +609,7 @@ export function selectMutantBudget(mutants: MutantSite[], maxMutants: number): M
 
 export async function planMutants(
   spans: FileDiffSpan[],
-  options?: { maxMutants?: number; fileCache?: Map<string, string> },
+  options?: { maxMutants?: number; fileCache?: Map<string, string>; cwd?: string },
 ): Promise<MutantSite[]> {
   const all: MutantSite[] = [];
   for (const span of spans) {
@@ -590,6 +622,7 @@ export async function planMutants(
         relPath: span.relPath,
         content,
         addedLines: span.addedLines,
+        cwd: options?.cwd,
       }),
     );
   }
@@ -608,9 +641,10 @@ export function emitSchemataForFile(
   relPath: string,
   content: string,
   mutants: MutantSite[],
+  cwd?: string,
 ): SchemataFileResult {
   if (isPythonFile(relPath)) {
-    return emitPythonSchemataForFile(absPath, relPath, content, mutants);
+    return emitPythonSchemataForFile(absPath, relPath, content, mutants, cwd);
   }
   const s = new MagicString(content);
   if (mutants.length === 0) {
@@ -678,6 +712,7 @@ export function emitSchemataForFile(
 export async function buildSchemataPlan(
   mutants: MutantSite[],
   fileCache?: Map<string, string>,
+  cwd?: string,
 ): Promise<SchemataPlan> {
   const byAbs = new Map<string, MutantSite[]>();
   for (const m of mutants) {
@@ -690,7 +725,7 @@ export async function buildSchemataPlan(
   for (const [absPath, fileMutants] of byAbs.entries()) {
     const content = fileCache?.get(absPath) ?? fs.readFileSync(absPath, 'utf8');
     const relPath = fileMutants[0].relPath;
-    filesByAbsPath.set(absPath, emitSchemataForFile(absPath, relPath, content, fileMutants));
+    filesByAbsPath.set(absPath, emitSchemataForFile(absPath, relPath, content, fileMutants, cwd));
   }
 
   return { mutants, filesByAbsPath };

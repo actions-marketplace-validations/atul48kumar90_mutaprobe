@@ -68,17 +68,29 @@ export function isWorkspaceRepo(repoRoot: string): boolean {
 export function partitionDiffByWorkspace(
   slice: DiffSlice,
   repoRoot: string,
-  hasPackageRunner?: (pkgDir: string) => boolean,
+  hasPackageRunner?: (pkgDir: string, ecosystem: 'js' | 'python') => boolean,
 ): WorkspaceGroup[] {
   const normRoot = path.resolve(repoRoot);
   const groups = new Map<string, WorkspaceGroup>();
+  const runnerCache = new Map<string, boolean>();
+
+  const checkHasRunner = (pkgDir: string, ecosystem: 'js' | 'python'): boolean => {
+    if (!hasPackageRunner) return true;
+    const k = `${ecosystem}:${pkgDir}`;
+    let hit = runnerCache.get(k);
+    if (hit === undefined) {
+      hit = hasPackageRunner(pkgDir, ecosystem);
+      runnerCache.set(k, hit);
+    }
+    return hit;
+  };
 
   const addSpan = (span: FileDiffSpan, isTest: boolean) => {
     const ecosystem: 'js' | 'python' = isPythonPath(span.relPath) ? 'python' : 'js';
     let pkgRoot = findNearestPackageRoot(span.absPath, normRoot, ecosystem);
     // If a sub-package has a package.json but no local runner config (root-hoisted Vitest/Jest),
     // fall back to repoRoot so root test configuration handles it cleanly.
-    if (pkgRoot !== normRoot && hasPackageRunner && !hasPackageRunner(pkgRoot)) {
+    if (pkgRoot !== normRoot && !checkHasRunner(pkgRoot, ecosystem)) {
       pkgRoot = normRoot;
     }
     const key = `${ecosystem}:${pkgRoot}`;

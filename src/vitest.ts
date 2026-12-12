@@ -16,6 +16,7 @@ import type {
 
 export interface RunnerOptions {
   cwd: string;
+  repoRoot?: string;
   timeoutMultiplier?: number;
   minTimeoutMs?: number;
 }
@@ -171,11 +172,21 @@ function makeTestKey(file: string, name: string): string {
   return `${file}::${name}`;
 }
 
-function findLocalVitestBin(cwd: string): string | null {
+function findLocalVitestCli(cwd: string, stopAt?: string): { command: string; prefixArgs: string[] } | null {
   let dir = path.resolve(cwd);
+  const boundary = stopAt ? path.resolve(stopAt) : dir;
+  const boundPrefix = boundary.endsWith(path.sep) ? boundary : `${boundary}${path.sep}`;
   while (true) {
-    const localBin = path.join(dir, 'node_modules', '.bin', 'vitest');
-    if (fs.existsSync(localBin)) return localBin;
+    // Prefer JS CLI entrypoint spawned via process.execPath (cross-platform Windows + POSIX)
+    const mjsEntry = path.join(dir, 'node_modules', 'vitest', 'vitest.mjs');
+    if (fs.existsSync(mjsEntry)) {
+      return { command: process.execPath, prefixArgs: [mjsEntry] };
+    }
+    const localBin = path.join(dir, 'node_modules', '.bin', process.platform === 'win32' ? 'vitest.cmd' : 'vitest');
+    if (fs.existsSync(localBin) && process.platform !== 'win32') {
+      return { command: localBin, prefixArgs: [] };
+    }
+    if (dir === boundary || !dir.startsWith(boundPrefix)) return null;
     const parent = path.dirname(dir);
     if (parent === dir) return null;
     dir = parent;
@@ -208,9 +219,10 @@ export class VitestAdapter implements RunnerAdapter {
   private activePlan: SchemataPlan | null = null;
   private activeCwd = '';
   // Legacy Vitest 1.x/2.x CLI schemata fallback (enables global mutaprobe without global vitest peer dep)
-  private cliFallbackBin: string | null = null;
+  private cliFallback: { command: string; prefixArgs: string[] } | null = null;
   private cliFallbackConfigPath: string | null = null;
   private cliFallbackBaselineMs = 1500;
+  private cliFallbackMaxHits = 0;
 
   async detect(cwd: string): Promise<boolean> {
     return detectVitest(cwd);
@@ -241,10 +253,15 @@ export class VitestAdapter implements RunnerAdapter {
     return setupPath;
   }
 
-  private async runLegacyCliBaseline(plan: SchemataPlan, cwd: string, startMs: number): Promise<BaselineResult> {
-    const bin = findLocalVitestBin(cwd);
-    if (!bin) {
-      throw new Error('Vitest >=3.0.0 runtime unavailable and local node_modules/.bin/vitest not found.');
+  private async runLegacyCliBaseline(
+    plan: SchemataPlan,
+    cwd: string,
+    stopAt: string | undefined,
+    startMs: number,
+  ): Promise<BaselineResult> {
+    const cli = findLocalVitestCli(cwd, stopAt);
+    if (!cli) {
+      throw new Error('Vitest >=3.0.0 runtime unavailable and local node_modules/vitest not found.');
     }
     const dir = this.ensureSetupTmpDir();
     const planMap: Record<string, string> = {};
@@ -266,8 +283,16 @@ export class VitestAdapter implements RunnerAdapter {
 const __mpHits = new Set();
 const __mpHitsFile = process.env.MUTAPROBE_HITS_FILE || '';
 globalThis.__MP_M__ = Number(process.env.MUTAPROBE_ACTIVE_ID || '0');
-globalThis.__MP_LIM__ = 50000;
+globalThis.__MP_LIM__ = Number(process.env.MUTAPROBE_HIT_LIMIT || '50000') || 50000;
 globalThis.__MP_C__ = 0;
+globalThis.__MP_BC__ = 0;
+if (globalThis.__MP_M__ === 0 && __mpHitsFile) {
+  process.on('exit', () => {
+    if (globalThis.__MP_BC__ > 0) {
+      try { fs.appendFileSync(__mpHitsFile, 'COUNT:' + globalThis.__MP_BC__ + '\\n'); } catch {}
+    }
+  });
+}
 globalThis.__MP_HIT__ = (id) => {
   if (!__mpHits.has(id)) {
     __mpHits.add(id);
@@ -285,7 +310,7 @@ globalThis.__MP_HIT__ = (id) => {
       configPath,
       `import fs from 'node:fs';
 import path from 'node:path';
-const plan = JSON.parse(fs.readFileSync(${JSON.stringify(planPath)}, 'utf8'));
+const plan = Object.assign(Object.create(null), JSON.parse(fs.readFileSync(${JSON.stringify(planPath)}, 'utf8')));
 export default {
   root: ${JSON.stringify(cwd)},
   plugins: [{
@@ -309,13 +334,14 @@ export default {
 `,
     );
 
-    this.cliFallbackBin = bin;
+    this.cliFallback = cli;
     this.cliFallbackConfigPath = configPath;
+    this.cliFallbackMaxHits = 0;
 
     const hitsFile = path.join(dir, 'baseline-hits.log');
     const res = await spawnWithTimeout({
-      command: bin,
-      args: ['run', '--config', configPath, '--silent'],
+      command: cli.command,
+      args: [...cli.prefixArgs, 'run', '--config', configPath, '--silent'],
       cwd,
       env: { MUTAPROBE_ACTIVE_ID: '0', MUTAPROBE_HITS_FILE: hitsFile },
       timeoutMs: 60_000,
@@ -335,8 +361,14 @@ export default {
 
     if (fs.existsSync(hitsFile)) {
       const ids = new Set<number>();
-      for (const line of fs.readFileSync(hitsFile, 'utf8').split(/\r?\n/)) {
-        const n = Number(line.trim());
+      for (const rawLine of fs.readFileSync(hitsFile, 'utf8').split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (line.startsWith('COUNT:')) {
+          const c = Number(line.slice(6));
+          if (Number.isFinite(c) && c > this.cliFallbackMaxHits) this.cliFallbackMaxHits = c;
+          continue;
+        }
+        const n = Number(line);
         if (Number.isInteger(n) && n > 0) ids.add(n);
       }
       for (const id of ids) {
@@ -362,11 +394,12 @@ export default {
       options.minTimeoutMs ?? 3000,
       Math.ceil(this.cliFallbackBaselineMs * (options.timeoutMultiplier ?? 5)),
     );
+    const hitLimit = String(Math.max(50000, this.cliFallbackMaxHits * 5));
     const res = await spawnWithTimeout({
-      command: this.cliFallbackBin!,
-      args: ['run', '--config', this.cliFallbackConfigPath!, '--bail=1', '--silent'],
+      command: this.cliFallback!.command,
+      args: [...this.cliFallback!.prefixArgs, 'run', '--config', this.cliFallbackConfigPath!, '--bail=1', '--silent'],
       cwd: this.activeCwd,
-      env: { MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '' },
+      env: { MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '', MUTAPROBE_HIT_LIMIT: hitLimit },
       timeoutMs,
     });
     const durationMs = Math.round(performance.now() - startMs);
@@ -490,7 +523,7 @@ export default {
     const { cwd } = options;
     this.activePlan = plan;
     this.activeCwd = cwd;
-    this.cliFallbackBin = null;
+    this.cliFallback = null;
     this.cliFallbackConfigPath = null;
 
     let specs: TestSpecification[];
@@ -498,8 +531,8 @@ export default {
       specs = await this.bootVitest(plan, cwd);
     } catch (bootErr) {
       // Automatically fall back to local Vitest 1.x/2.x CLI schemata runner when Vitest 3+ Node API is unavailable
-      if (findLocalVitestBin(cwd)) {
-        return this.runLegacyCliBaseline(plan, cwd, startMs);
+      if (findLocalVitestCli(cwd, options.repoRoot)) {
+        return this.runLegacyCliBaseline(plan, cwd, options.repoRoot, startMs);
       }
       throw bootErr;
     }
@@ -604,7 +637,7 @@ export default {
       return { mutant, status: 'NO_COVERAGE', coveringTests: [], durationMs: 0 };
     }
 
-    if (this.cliFallbackBin && this.cliFallbackConfigPath) {
+    if (this.cliFallback && this.cliFallbackConfigPath) {
       return this.runLegacyCliMutant(mutant, coveringTests, options);
     }
 
@@ -681,6 +714,8 @@ export default {
 
         const durationMs = Math.round(performance.now() - startMs);
         if (timedOut || outcome === 'TIMEOUT') {
+          // Suppress late rejection from cancelled runPromise after closing wedged worker
+          runPromise.catch(() => {});
           // Tear down wedged worker so the next mutant gets a clean warm instance
           const wedged = this.vitest;
           this.vitest = null;

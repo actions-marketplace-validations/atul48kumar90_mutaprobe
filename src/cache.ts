@@ -107,11 +107,33 @@ export class MutantCache {
     mutant: MutantSite;
     coveringTests: TestRef[];
     changedSourceAbsPaths: string[];
+    changedTestAbsPaths?: string[];
     packageRoot: string;
-  }): string {
-    const { adapterName, mutant, coveringTests, changedSourceAbsPaths, packageRoot } = input;
+  }): string | null {
+    const { adapterName, mutant, coveringTests, changedSourceAbsPaths, changedTestAbsPaths = [], packageRoot } = input;
     const uniqueTestFiles = [...new Set(coveringTests.map((t) => path.resolve(packageRoot, t.file)))].sort();
+    // Soundness guard: if any covering test ref is synthetic / missing on disk (e.g. legacy Vitest fallback),
+    // bypass caching so test edits can never yield stale KILLED cache hits.
+    if (uniqueTestFiles.length === 0 || uniqueTestFiles.some((tf) => !fs.existsSync(tf))) {
+      return null;
+    }
     const sortedSources = [...new Set(changedSourceAbsPaths.map((p) => path.resolve(p)))].sort();
+    const sortedChangedTests = [...new Set(changedTestAbsPaths.map((p) => path.resolve(p)))].sort();
+
+    const configFiles = [
+      'package.json',
+      'tsconfig.json',
+      'pyproject.toml',
+      'pytest.ini',
+      'vitest.config.ts',
+      'vitest.config.mts',
+      'vitest.config.js',
+      'vitest.config.mjs',
+      'jest.config.cjs',
+      'jest.config.js',
+      'jest.config.mjs',
+      'jest.config.ts',
+    ];
 
     const parts: string[] = [
       CACHE_SCHEMA_VERSION,
@@ -119,14 +141,21 @@ export class MutantCache {
       mutant.relPath,
       mutant.operatorId,
       String(mutant.line),
+      String(mutant.column),
+      String(mutant.start),
       mutant.originalText,
       mutant.mutatedText,
       this.hashFile(mutant.absPath),
-      this.hashFile(path.join(packageRoot, 'package.json')),
-      this.hashFile(path.join(packageRoot, 'pyproject.toml')),
     ];
+    for (const cfg of configFiles) {
+      const cfgPath = path.join(packageRoot, cfg);
+      if (fs.existsSync(cfgPath)) parts.push(`C:${cfg}:${this.hashFile(cfgPath)}`);
+    }
     for (const s of sortedSources) {
       parts.push(`S:${s}:${this.hashFile(s)}`);
+    }
+    for (const ct of sortedChangedTests) {
+      parts.push(`CT:${ct}:${this.hashFile(ct)}`);
     }
     for (const tf of uniqueTestFiles) {
       parts.push(`T:${tf}:${this.hashFile(tf)}`);
@@ -173,7 +202,7 @@ export class MutantCache {
         version: CACHE_SCHEMA_VERSION,
         entries: Object.fromEntries(pairs),
       };
-      const tmpPath = `${this.cachePath}.${process.pid}.tmp`;
+      const tmpPath = `${this.cachePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(payload));
       fs.renameSync(tmpPath, this.cachePath);
       this.dirty = false;
