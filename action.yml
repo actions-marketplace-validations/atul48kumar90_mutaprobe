@@ -1,0 +1,77 @@
+name: 'mutaprobe'
+description: 'Sub-second diff-scoped Mutant Schemata & AI test-theater gate for Vitest and TS/JS PRs'
+inputs:
+  base-ref:
+    description: 'Git base ref to diff against (defaults to PR base branch)'
+    required: false
+    default: ''
+  strict:
+    description: 'Fail on HIGH-tier boundary/logic survivors and weak assertions'
+    required: false
+    default: 'false'
+  max-mutants:
+    description: 'Max mutants to test (0 = unlimited)'
+    required: false
+    default: '0'
+  comment:
+    description: 'Post or update a sticky Markdown PR comment'
+    required: false
+    default: 'true'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run mutaprobe
+      id: run
+      shell: bash
+      run: |
+        BASE="${{ inputs.base-ref }}"
+        if [ -z "$BASE" ] && [ -n "${{ github.base_ref }}" ]; then
+          BASE="origin/${{ github.base_ref }}"
+        fi
+        ARGS="--max-mutants ${{ inputs.max-mutants }} --format markdown"
+        if [ -n "$BASE" ]; then
+          ARGS="$ARGS --base $BASE"
+        fi
+        if [ "${{ inputs.strict }}" = "true" ]; then
+          ARGS="$ARGS --strict"
+        fi
+        set +e
+        npx --yes mutaprobe check $ARGS > mutaprobe-report.md
+        CODE=$?
+        set -e
+        echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+        cat mutaprobe-report.md
+
+    - name: Post sticky PR report
+      if: inputs.comment == 'true' && github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          const body = fs.readFileSync('mutaprobe-report.md', 'utf8');
+          const { data: comments } = await github.rest.issues.listComments({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.issue.number,
+          });
+          const existing = comments.find(c => c.body && c.body.includes('<!-- mutaprobe-report -->'));
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: existing.id,
+              body,
+            });
+          } else {
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+          }
+
+    - name: Enforce exit status
+      shell: bash
+      run: exit ${{ steps.run.outputs.exit_code }}

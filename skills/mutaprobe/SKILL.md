@@ -1,0 +1,30 @@
+---
+name: mutaprobe
+description: Verify newly written TypeScript/JavaScript tests actually catch real logic regressions before finishing a task or opening a PR. Use after writing or modifying code and tests, or whenever checking test quality and mutation survival.
+---
+
+# mutaprobe — Prove Your Tests Can Fail
+
+A green test suite only proves code executed — not that your tests notice when behavior breaks. Run `mutaprobe` before declaring a task complete.
+
+## Workflow
+
+1. **Run verification on your current diff**:
+   - Prefer the MCP tool `verify_diff` if connected, or run:
+     ```bash
+     npx mutaprobe check
+     ```
+   - For non-Vitest TS/JS repos, run the `<100ms` static audit:
+     ```bash
+     npx mutaprobe audit
+     ```
+
+2. **Fix every `CRITICAL` finding before finishing**:
+   - **Test-Theater findings** (`SELF_MOCKING_TARGET`, `ZERO_ASSERTION_TEST`, `ASSERTION_REMOVED_IN_DIFF`, `TEST_SKIPPED_OR_FOCUSED`, `TAUTOLOGY_ASSERTION`): remove self-mocks, restore deleted assertions, and assert concrete outputs or side effects.
+   - **Surviving / Uncovered mutants**: read the exact `file:line`, mutation (`original → mutated`), and `fix` hint, then add a targeted behavioral test that fails when the mutation is active and passes on the real code.
+   - Do **not** weaken assertions or skip tests to silence a check.
+
+3. **Re-run `npx mutaprobe check`** and confirm `verdict=PASS` before reporting done.
+
+## Honest Scope
+Mutation testing proves your tests detect changes to the code as written — it does not prove requirements were understood correctly. Pair with spec review for ambiguous requirements.
