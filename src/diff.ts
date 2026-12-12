@@ -3,13 +3,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DiffMode, DiffSlice, FileDiffSpan } from './types.js';
 
-const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
-const IGNORED_SEGMENTS = new Set(['node_modules', 'dist', 'build', 'coverage', '.git']);
-const TEST_FILE_PATTERN =
-  /(^|\/)(__tests__|tests?)\/.*\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$|\.(test|spec|e2e|integration)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py']);
+const IGNORED_SEGMENTS = new Set([
+  'node_modules',
+  'dist',
+  'build',
+  'coverage',
+  '.git',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.tox',
+]);
+const JS_TEST_FILE_PATTERN =
+  /(^|\/)(__tests__|tests?)\/.*\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$|\.(test|spec|test-d|spec-d|tst|e2e|integration)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const PY_TEST_FILE_PATTERN = /(^|\/)(test_[^/]+\.py|[^/]+_test\.py)$/;
+const PY_NON_TEST_BASENAMES = new Set(['__init__.py', 'conftest.py', 'setup.py']);
 const HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
-
-const globCache = new Map<string, RegExp>();
 
 export function normalizePosix(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
@@ -17,7 +29,6 @@ export function normalizePosix(filePath: string): string {
 
 const MAX_IGNORE_PATTERNS = 200;
 const MAX_PATTERN_LEN = 256;
-const MAX_GLOB_CACHE = 1000;
 
 export function loadIgnorePatterns(cwd: string, extra: string[] = []): string[] {
   const patterns: string[] = [];
@@ -42,43 +53,92 @@ export function loadIgnorePatterns(cwd: string, extra: string[] = []): string[] 
   return patterns;
 }
 
-function globToRegExp(pattern: string): RegExp {
+/**
+ * Deterministic O(P * S) glob matcher (no RegExp compilation, immune to ReDoS).
+ * Supports `*` (single path segment), `**` (zero or more segments/chars), and `?` (single non-slash char).
+ */
+function matchGlobLinear(pattern: string, text: string): boolean {
   const clean = normalizePosix(pattern)
     .replace(/^\/+/, '')
     .replace(/\/+$/, '')
     .replace(/\*{3,}/g, '**')
     .replace(/(?:\*\*\/){2,}/g, '**/');
-  const cached = globCache.get(clean);
-  if (cached) return cached;
+  if (!clean) return false;
 
-  let regex = '^';
+  // Tokenize pattern into linear steps: 'GLOBSTAR' (**), 'GLOBSTAR_DIR' (**/), 'STAR' (*), 'QMARK' (?), or literal char
+  const tokens: Array<{ kind: 'GS' | 'GSD' | 'ST' | 'QM' | 'CH'; ch?: string }> = [];
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
     if (ch === '*') {
       if (clean[i + 1] === '*') {
         if (clean[i + 2] === '/') {
-          regex += '(?:.*/)?';
+          tokens.push({ kind: 'GSD' });
           i += 2;
         } else {
-          regex += '.*';
+          tokens.push({ kind: 'GS' });
           i += 1;
         }
       } else {
-        regex += '[^/]*';
+        tokens.push({ kind: 'ST' });
       }
     } else if (ch === '?') {
-      regex += '[^/]';
-    } else if ('.+^${}()|[]\\'.includes(ch)) {
-      regex += `\\${ch}`;
+      tokens.push({ kind: 'QM' });
     } else {
-      regex += ch;
+      tokens.push({ kind: 'CH', ch });
     }
   }
-  regex += '(?:/.*)?$';
-  const compiled = new RegExp(regex);
-  if (globCache.size >= MAX_GLOB_CACHE) globCache.clear();
-  globCache.set(clean, compiled);
-  return compiled;
+
+  const m = tokens.length;
+  const n = text.length;
+  // dp[i][j] = tokens[0..i) matches text[0..j); computed row-by-row in O(m * n)
+  let prev = new Uint8Array(n + 1);
+  prev[0] = 1;
+  for (let i = 0; i < m; i++) {
+    const tok = tokens[i];
+    const curr = new Uint8Array(n + 1);
+    if (tok.kind === 'GS') {
+      let seen = 0;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j]) seen = 1;
+        curr[j] = seen;
+      }
+    } else if (tok.kind === 'GSD') {
+      // Matches empty string OR any prefix ending with '/'
+      let seen = 0;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j]) {
+          curr[j] = 1;
+          seen = 1;
+        } else if (seen && j > 0 && text[j - 1] === '/') {
+          curr[j] = 1;
+        }
+      }
+    } else if (tok.kind === 'ST') {
+      let run = 0;
+      for (let j = 0; j <= n; j++) {
+        if (j > 0 && text[j - 1] === '/') run = 0;
+        if (prev[j]) run = 1;
+        curr[j] = run;
+      }
+    } else if (tok.kind === 'QM') {
+      for (let j = 1; j <= n; j++) {
+        if (prev[j - 1] && text[j - 1] !== '/') curr[j] = 1;
+      }
+    } else {
+      const c = tok.ch!;
+      for (let j = 1; j <= n; j++) {
+        if (prev[j - 1] && text[j - 1] === c) curr[j] = 1;
+      }
+    }
+    prev = curr;
+  }
+
+  // Match full path OR directory prefix (`pattern` matches `pattern/...`)
+  if (prev[n]) return true;
+  for (let j = 1; j < n; j++) {
+    if (prev[j] && text[j] === '/') return true;
+  }
+  return false;
 }
 
 export function isIgnoredPath(relPath: string, patterns: string[]): boolean {
@@ -90,9 +150,13 @@ export function isIgnoredPath(relPath: string, patterns: string[]): boolean {
     if (!clean.includes('/') && !clean.includes('*') && !clean.includes('?')) {
       if (normalized === clean || normalized.split('/').includes(clean)) return true;
     }
-    if (globToRegExp(clean).test(normalized)) return true;
+    if (matchGlobLinear(clean, normalized)) return true;
   }
   return false;
+}
+
+export function isPythonFile(relPath: string): boolean {
+  return normalizePosix(relPath).toLowerCase().endsWith('.py');
 }
 
 export function isSupportedCodeFile(relPath: string): boolean {
@@ -105,7 +169,13 @@ export function isSupportedCodeFile(relPath: string): boolean {
 }
 
 export function isTestFile(relPath: string): boolean {
-  return TEST_FILE_PATTERN.test(normalizePosix(relPath));
+  const normalized = normalizePosix(relPath);
+  if (isPythonFile(normalized)) {
+    const base = path.posix.basename(normalized);
+    if (PY_NON_TEST_BASENAMES.has(base)) return false;
+    return PY_TEST_FILE_PATTERN.test(normalized) || /(^|\/)tests?\/.*\.py$/.test(normalized);
+  }
+  return JS_TEST_FILE_PATTERN.test(normalized);
 }
 
 function splitAndSort(

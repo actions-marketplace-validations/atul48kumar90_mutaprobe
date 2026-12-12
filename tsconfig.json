@@ -11,7 +11,8 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
-    "sourceMap": true
+    "removeComments": true,
+    "sourceMap": false
   },
   "include": ["src/**/*"]
 }

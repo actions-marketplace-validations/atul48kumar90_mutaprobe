@@ -1,15 +1,17 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
-import { isIgnoredPath, isTestFile, loadIgnorePatterns, normalizePosix } from './diff.js';
+import { isIgnoredPath, isPythonFile, isTestFile, loadIgnorePatterns, normalizePosix } from './diff.js';
+import { mapWithConcurrency, spawnWithTimeout } from './exec.js';
+import { detectPythonTests, PythonTestAdapter } from './python.js';
 import type {
   BaselineResult,
   MutantOutcome,
   MutantSite,
+  RunnerName,
   SchemataPlan,
   TestRef,
 } from './types.js';
@@ -67,7 +69,7 @@ export function discoverTestFiles(cwd: string): string[] {
       if (isIgnoredPath(rel, ignorePatterns)) continue;
       if (entry.isDirectory()) {
         walk(abs);
-      } else if (entry.isFile() && isTestFile(rel)) {
+      } else if (entry.isFile() && !isPythonFile(rel) && isTestFile(rel)) {
         found.push(rel);
       }
     }
@@ -114,11 +116,11 @@ export async function detectNodeTest(
   pkg: Record<string, any> | null = readPkg(cwd),
   samples?: string[],
 ): Promise<boolean> {
-  if (pkg?.scripts?.test && /\bnode\b[^|&;]*--test\b/.test(String(pkg.scripts.test))) return true;
+  if (pkg?.scripts?.test && /\b(node\b[^|&;]*--test|borp)\b/.test(String(pkg.scripts.test))) return true;
   return (samples ?? readSampleTestContents(cwd)).some((c) => /['"]node:test['"]/.test(c));
 }
 
-export async function detectRunner(cwd: string): Promise<'vitest' | 'bun' | 'jest' | 'node' | null> {
+export async function detectRunner(cwd: string): Promise<RunnerName | null> {
   if (await detectVitest(cwd)) return 'vitest';
   const pkg = readPkg(cwd);
   if (await detectJest(cwd, pkg)) {
@@ -131,13 +133,14 @@ export async function detectRunner(cwd: string): Promise<'vitest' | 'bun' | 'jes
   if (fs.existsSync(path.join(cwd, 'bunfig.toml')) || /\bbun\s+test\b/.test(String(pkg?.scripts?.test ?? ''))) {
     return 'bun';
   }
-  if (/\bnode\b[^|&;]*--test\b/.test(String(pkg?.scripts?.test ?? ''))) {
+  if (/\b(node\b[^|&;]*--test|borp)\b/.test(String(pkg?.scripts?.test ?? ''))) {
     return 'node';
   }
   // Only walk test files once if config files & package.json did not identify the runner
   const samples = readSampleTestContents(cwd);
   if (samples.some((c) => /['"]bun:test['"]/.test(c))) return 'bun';
   if (samples.some((c) => /['"]node:test['"]/.test(c))) return 'node';
+  if (detectPythonTests(cwd)) return 'python';
   return null;
 }
 
@@ -146,6 +149,7 @@ export async function autoSelectAdapter(cwd: string): Promise<RunnerAdapter> {
   if (detected === 'bun') return new BunTestAdapter();
   if (detected === 'jest') return new JestAdapter();
   if (detected === 'node') return new NodeTestAdapter();
+  if (detected === 'python') return new PythonTestAdapter();
   return new VitestAdapter();
 }
 
@@ -168,8 +172,16 @@ function buildRuntimeGlobals(isTs: boolean): string {
   return `const __mpHits = new Set${isTs ? '<number>' : ''}();
 const __mpHitsFile = process.env.MUTAPROBE_HITS_FILE || '';
 ${g}.__MP_M__ = Number(process.env.MUTAPROBE_ACTIVE_ID || '0');
-${g}.__MP_LIM__ = 50000;
+${g}.__MP_LIM__ = Number(process.env.MUTAPROBE_HIT_LIMIT || '50000') || 50000;
 ${g}.__MP_C__ = 0;
+${g}.__MP_BC__ = 0;
+if (${g}.__MP_M__ === 0 && __mpHitsFile) {
+  process.on('exit', () => {
+    if (${g}.__MP_BC__ > 0) {
+      try { fs.appendFileSync(__mpHitsFile, 'COUNT:' + ${g}.__MP_BC__ + '\\n'); } catch {}
+    }
+  });
+}
 ${g}.__MP_HIT__ = (id${idType}) => {
   if (!__mpHits.has(id)) {
     __mpHits.add(id);
@@ -180,97 +192,25 @@ ${g}.__MP_HIT__ = (id${idType}) => {
 };`;
 }
 
-function readHitsFile(hitsFile: string): number[] {
-  if (!fs.existsSync(hitsFile)) return [];
+function readHitsFile(hitsFile: string): { ids: number[]; maxCount: number } {
+  if (!fs.existsSync(hitsFile)) return { ids: [], maxCount: 0 };
   try {
     const ids = new Set<number>();
-    for (const line of fs.readFileSync(hitsFile, 'utf8').split(/\r?\n/)) {
-      const n = Number(line.trim());
+    let maxCount = 0;
+    for (const rawLine of fs.readFileSync(hitsFile, 'utf8').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.startsWith('COUNT:')) {
+        const c = Number(line.slice(6));
+        if (Number.isFinite(c) && c > maxCount) maxCount = c;
+        continue;
+      }
+      const n = Number(line);
       if (Number.isInteger(n) && n > 0) ids.add(n);
     }
-    return [...ids];
+    return { ids: [...ids], maxCount };
   } catch {
-    return [];
+    return { ids: [], maxCount: 0 };
   }
-}
-
-const MAX_STDIO_BYTES = 1024 * 1024;
-
-function spawnWithTimeout(input: {
-  command: string;
-  args: string[];
-  cwd: string;
-  env: Record<string, string | undefined>;
-  timeoutMs: number;
-}): Promise<{ exitCode: number; timedOut: boolean; stdout: string; stderr: string; durationMs: number }> {
-  const start = performance.now();
-  return new Promise((resolve, reject) => {
-    const child = spawn(input.command, input.args, {
-      cwd: input.cwd,
-      env: { ...process.env, ...input.env },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let settled = false;
-
-    child.stdout?.on('data', (chunk) => {
-      if (stdout.length < MAX_STDIO_BYTES) stdout += String(chunk).slice(0, MAX_STDIO_BYTES - stdout.length);
-    });
-    child.stderr?.on('data', (chunk) => {
-      if (stderr.length < MAX_STDIO_BYTES) stderr += String(chunk).slice(0, MAX_STDIO_BYTES - stderr.length);
-    });
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-    }, input.timeoutMs);
-    timer.unref?.();
-
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    });
-
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        exitCode: code ?? (timedOut ? 137 : 1),
-        timedOut,
-        stdout,
-        stderr,
-        durationMs: Math.round(performance.now() - start),
-      });
-    });
-  });
-}
-
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  concurrency: number,
-  fn: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let nextIdx = 0;
-  const workerCount = Math.min(Math.max(1, concurrency), items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIdx < items.length) {
-        const idx = nextIdx++;
-        results[idx] = await fn(items[idx], idx);
-      }
-    }),
-  );
-  return results;
 }
 
 function resolveTypeScriptModuleUrl(): string {
@@ -284,12 +224,13 @@ abstract class SubprocessSchemataAdapter implements RunnerAdapter {
   protected tmpDir: string | null = null;
   protected testFiles: string[] = [];
   protected baselineFileDurations = new Map<string, number>();
+  protected maxBaselineHits = 0;
 
   abstract detect(cwd: string): Promise<boolean>;
   protected filterTestFiles(files: string[], _cwd: string): string[] {
     return files;
   }
-  protected abstract prepareRuntime(plan: SchemataPlan, cwd: string, tmpDir: string): Promise<void>;
+  protected abstract prepareRuntime(plan: SchemataPlan, cwd: string, tmpDir: string, repoRoot?: string): Promise<void>;
   protected abstract buildCommand(testFile: string, options: { bail: boolean }): {
     command: string;
     args: string[];
@@ -311,11 +252,12 @@ abstract class SubprocessSchemataAdapter implements RunnerAdapter {
     } catch {
       // non-POSIX filesystem
     }
-    await this.prepareRuntime(plan, options.cwd, this.tmpDir);
+    await this.prepareRuntime(plan, options.cwd, this.tmpDir, options.repoRoot);
 
     const hitMap = new Map<number, TestRef[]>();
     const testDurationsMs = new Map<string, number>();
     const timeoutMs = Math.max(30_000, options.minTimeoutMs ?? 30_000);
+    this.maxBaselineHits = 0;
 
     const runs = await mapWithConcurrency(this.testFiles, this.concurrency, async (relFile, i) => {
       const hitsFile = path.join(this.tmpDir!, `hits-${i}.log`);
@@ -345,7 +287,9 @@ abstract class SubprocessSchemataAdapter implements RunnerAdapter {
         };
       }
 
-      for (const id of readHitsFile(hitsFile)) {
+      const { ids, maxCount } = readHitsFile(hitsFile);
+      if (maxCount > this.maxBaselineHits) this.maxBaselineHits = maxCount;
+      for (const id of ids) {
         const list = hitMap.get(id) ?? [];
         list.push({ file: relFile, name: relFile });
         hitMap.set(id, list);
@@ -377,6 +321,7 @@ abstract class SubprocessSchemataAdapter implements RunnerAdapter {
     );
     const multiplier = options.timeoutMultiplier ?? 5;
     const minTimeout = options.minTimeoutMs ?? 2_000;
+    const hitLimit = String(Math.max(50000, this.maxBaselineHits * 5));
 
     for (const relFile of uniqueFiles) {
       const baseMs = this.baselineFileDurations.get(relFile) ?? 250;
@@ -386,7 +331,7 @@ abstract class SubprocessSchemataAdapter implements RunnerAdapter {
         command: spec.command,
         args: spec.args,
         cwd: options.cwd,
-        env: { ...spec.env, MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '' },
+        env: { ...spec.env, MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '', MUTAPROBE_HIT_LIMIT: hitLimit },
         timeoutMs,
       });
 
@@ -461,7 +406,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from ${JSON.stringify(tsHref)};
 
-const plan = JSON.parse(fs.readFileSync(${JSON.stringify(planPath)}, 'utf8'));
+const plan = Object.assign(Object.create(null), JSON.parse(fs.readFileSync(${JSON.stringify(planPath)}, 'utf8')));
 const TS_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts']);
 
 function tryResolveTsVariant(specifier, parentFile) {
@@ -523,7 +468,7 @@ export async function load(url, context, nextLoad) {
 import Module, { register } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
-const plan = JSON.parse(fs.readFileSync(${JSON.stringify(planPath)}, 'utf8'));
+const plan = Object.assign(Object.create(null), JSON.parse(fs.readFileSync(${JSON.stringify(planPath)}, 'utf8')));
 ${buildRuntimeGlobals(false)}
 
 const origCompile = Module.prototype._compile;
@@ -575,7 +520,7 @@ export class BunTestAdapter extends SubprocessSchemataAdapter {
 import path from 'node:path';
 import { plugin } from 'bun';
 
-const plan = JSON.parse(fs.readFileSync(${JSON.stringify(planPath)}, 'utf8'));
+const plan = Object.assign(Object.create(null), JSON.parse(fs.readFileSync(${JSON.stringify(planPath)}, 'utf8')));
 ${buildRuntimeGlobals(true)}
 
 plugin({
@@ -606,7 +551,7 @@ plugin({
 
 export class JestAdapter extends SubprocessSchemataAdapter {
   readonly name = 'jest' as const;
-  private jestBin = '';
+  private jestCli: { command: string; prefixArgs: string[] } = { command: '', prefixArgs: [] };
   private wrapperConfigPath = '';
 
   async detect(cwd: string): Promise<boolean> {
@@ -617,12 +562,28 @@ export class JestAdapter extends SubprocessSchemataAdapter {
     return files.filter((f) => JEST_TEST_FILE_RE.test(f));
   }
 
-  private resolveJestBin(cwd: string): string {
-    const localBin = path.join(cwd, 'node_modules', '.bin', 'jest');
-    if (fs.existsSync(localBin)) return localBin;
+  private resolveJestCli(cwd: string, stopAt?: string): { command: string; prefixArgs: string[] } {
+    let dir = path.resolve(cwd);
+    const boundary = stopAt ? path.resolve(stopAt) : dir;
+    const boundPrefix = boundary.endsWith(path.sep) ? boundary : `${boundary}${path.sep}`;
+    while (true) {
+      const jsEntry = path.join(dir, 'node_modules', 'jest', 'bin', 'jest.js');
+      if (fs.existsSync(jsEntry)) {
+        return { command: process.execPath, prefixArgs: [jsEntry] };
+      }
+      const localBin = path.join(dir, 'node_modules', '.bin', 'jest');
+      if (fs.existsSync(localBin) && process.platform !== 'win32') {
+        return { command: localBin, prefixArgs: [] };
+      }
+      if (dir === boundary || !dir.startsWith(boundPrefix)) break;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
     try {
       const req = createRequire(path.join(cwd, 'package.json'));
-      return req.resolve('jest/bin/jest');
+      const resolved = req.resolve('jest/bin/jest');
+      return { command: process.execPath, prefixArgs: [resolved] };
     } catch {
       throw new Error(`Jest binary not found in ${cwd}/node_modules. Run npm install first.`);
     }
@@ -642,8 +603,8 @@ export class JestAdapter extends SubprocessSchemataAdapter {
     return { kind: 'none' };
   }
 
-  protected async prepareRuntime(plan: SchemataPlan, cwd: string, tmpDir: string): Promise<void> {
-    this.jestBin = this.resolveJestBin(cwd);
+  protected async prepareRuntime(plan: SchemataPlan, cwd: string, tmpDir: string, repoRoot?: string): Promise<void> {
+    this.jestCli = this.resolveJestCli(cwd, repoRoot);
     const planPath = path.join(tmpDir, 'plan.json');
     fs.writeFileSync(planPath, JSON.stringify(serializePlanMap(plan)));
 
@@ -658,7 +619,7 @@ export class JestAdapter extends SubprocessSchemataAdapter {
       `const fs = require('node:fs');
 const path = require('node:path');
 const ts = require(${JSON.stringify(tsCjsPath)});
-const plan = JSON.parse(fs.readFileSync(${JSON.stringify(planPath)}, 'utf8'));
+const plan = Object.assign(Object.create(null), JSON.parse(fs.readFileSync(${JSON.stringify(planPath)}, 'utf8')));
 
 module.exports = {
   process(sourceText, sourcePath) {
@@ -699,27 +660,106 @@ module.exports = {
     }
 
     this.wrapperConfigPath = path.join(tmpDir, 'jest.config.cjs');
+    const jestCacheDir = path.join(tmpDir, 'jest-cache');
     const isAsync = baseInfo.kind === 'esm';
-    const mergeBody = `const prevSetup = Array.isArray(base.setupFilesAfterEnv) ? base.setupFilesAfterEnv : [];
+    const buildConfigFn = `function __mpMerge(resolved) {
+  const base = resolved && typeof resolved === 'object' ? resolved : {};
+  const prevSetup = Array.isArray(base.setupFilesAfterEnv) ? base.setupFilesAfterEnv : [];
+  const prevMapper = base.moduleNameMapper && typeof base.moduleNameMapper === 'object' ? base.moduleNameMapper : {};
+  const rootDir = base.rootDir ? require('node:path').resolve(${JSON.stringify(cwd)}, base.rootDir) : ${JSON.stringify(cwd)};
   return {
     ...base,
-    rootDir: ${JSON.stringify(cwd)},
-    cache: false,
+    rootDir,
+    cache: true,
+    cacheDirectory: ${JSON.stringify(jestCacheDir)},
+    watchman: false,
+    moduleNameMapper: { ...prevMapper, '^(\\\\.{1,2}/.*)\\\\.js$': '$1' },
     setupFilesAfterEnv: [...prevSetup, ${JSON.stringify(setupPath)}],
     transform: { '^.+\\\\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$': ${JSON.stringify(transformerPath)} },
-  };`;
+  };
+}`;
     fs.writeFileSync(
       this.wrapperConfigPath,
       isAsync
-        ? `module.exports = async () => {\n  const base = await (async () => { ${baseLoader} })();\n  ${mergeBody}\n};\n`
-        : `const base = (() => { ${baseLoader} })();\nmodule.exports = (() => {\n  ${mergeBody}\n})();\n`,
+        ? `${buildConfigFn}\nmodule.exports = async () => {\n  const rawBase = await (async () => { ${baseLoader} })();\n  const resolved = typeof rawBase === 'function' ? await rawBase() : rawBase;\n  return __mpMerge(resolved);\n};\n`
+        : `${buildConfigFn}\nconst __rawBase = (() => { ${baseLoader} })();\nconst __resolved = typeof __rawBase === 'function' ? __rawBase() : __rawBase;\nmodule.exports = __resolved && typeof __resolved.then === 'function'\n  ? async () => __mpMerge(await __resolved)\n  : __mpMerge(__resolved);\n`,
     );
   }
 
   protected buildCommand(testFile: string, options: { bail: boolean }): { command: string; args: string[] } {
-    const args = ['--config', this.wrapperConfigPath, '--runInBand', '--no-cache', '--silent', '--passWithNoTests'];
+    const args = [
+      ...this.jestCli.prefixArgs,
+      '--config',
+      this.wrapperConfigPath,
+      '--runInBand',
+      '--silent',
+      '--passWithNoTests',
+      '--runTestsByPath',
+    ];
     if (options.bail) args.push('--bail');
     args.push(safeTestArg(testFile));
-    return { command: this.jestBin, args };
+    return { command: this.jestCli.command, args };
+  }
+
+  override async runMutant(
+    mutant: MutantSite,
+    coveringTests: TestRef[],
+    options: RunnerOptions,
+  ): Promise<MutantOutcome> {
+    const start = performance.now();
+    if (coveringTests.length === 0) {
+      return { mutant, status: 'NO_COVERAGE', coveringTests: [], durationMs: 0 };
+    }
+    // Batch all covering test files into one Jest invocation with --bail to avoid paying Jest boot overhead per file
+    const uniqueFiles = [...new Set(coveringTests.map((t) => t.file))].sort(
+      (a, b) =>
+        (this.baselineFileDurations.get(a) ?? Number.MAX_SAFE_INTEGER) -
+        (this.baselineFileDurations.get(b) ?? Number.MAX_SAFE_INTEGER),
+    );
+    const totalBaseMs = uniqueFiles.reduce((sum, f) => sum + (this.baselineFileDurations.get(f) ?? 250), 0);
+    const timeoutMs = Math.max(options.minTimeoutMs ?? 3_000, Math.ceil(totalBaseMs * (options.timeoutMultiplier ?? 5)));
+    const hitLimit = String(Math.max(50000, this.maxBaselineHits * 5));
+    const args = [
+      ...this.jestCli.prefixArgs,
+      '--config',
+      this.wrapperConfigPath,
+      '--runInBand',
+      '--silent',
+      '--passWithNoTests',
+      '--bail',
+      '--runTestsByPath',
+      ...uniqueFiles.map((f) => safeTestArg(f)),
+    ];
+    const res = await spawnWithTimeout({
+      command: this.jestCli.command,
+      args,
+      cwd: options.cwd,
+      env: { MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '', MUTAPROBE_HIT_LIMIT: hitLimit },
+      timeoutMs,
+    });
+    if (res.timedOut || /__MP_HIT_LIMIT__/.test(res.stderr + res.stdout)) {
+      return {
+        mutant,
+        status: 'KILLED_TIMEOUT',
+        killedBy: { file: uniqueFiles[0], name: uniqueFiles[0] },
+        coveringTests,
+        durationMs: Math.round(performance.now() - start),
+      };
+    }
+    if (res.exitCode !== 0) {
+      return {
+        mutant,
+        status: 'KILLED',
+        killedBy: { file: uniqueFiles[0], name: uniqueFiles[0] },
+        coveringTests,
+        durationMs: Math.round(performance.now() - start),
+      };
+    }
+    return {
+      mutant,
+      status: 'SURVIVED',
+      coveringTests,
+      durationMs: Math.round(performance.now() - start),
+    };
   }
 }

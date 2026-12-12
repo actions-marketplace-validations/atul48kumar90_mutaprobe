@@ -7,7 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { sliceGitDiff } from './diff.js';
-import { EXIT_CODES } from './types.js';
+import { readPackageVersion } from './exec.js';
+import { EXIT_CODES, type DiffMode } from './types.js';
 import type { ReportFormat } from './index.js';
 
 function buildHookCmd(agent: HookAgent, opts: { global?: boolean; mutate?: boolean }): string {
@@ -20,16 +21,16 @@ function buildHookCmd(agent: HookAgent, opts: { global?: boolean; mutate?: boole
 function buildCursorRule(global?: boolean): string {
   const cmd = global ? 'mutaprobe check' : 'npx --no-install mutaprobe check';
   return `---
-description: Automatically verify newly written or modified TypeScript/JS code and tests with mutaprobe before concluding any coding task.
+description: Automatically verify newly written or modified TypeScript/JS/Python code and tests with mutaprobe before concluding any coding task.
 alwaysApply: true
 ---
 
 # Automatic Test Integrity Verification
 
-After creating or modifying TypeScript/JavaScript source files or tests, automatically run \`mutaprobe\` before finishing — even if the user did not explicitly ask for it:
+After creating or modifying TypeScript/JavaScript or Python source files or tests, automatically run \`mutaprobe\` before finishing — even if the user did not explicitly ask for it:
 
 1. Prefer calling the \`verify_diff\` MCP tool, or run \`${cmd}\`.
-2. Fix any \`CRITICAL\` test-theater findings (\`SELF_MOCKING_TARGET\`, \`ZERO_ASSERTION_TEST\`, \`ASSERTION_REMOVED_IN_DIFF\`, \`COMMENTED_OUT_ASSERTION\`, \`SWALLOWED_ERROR_IN_TEST\`, \`TEST_SKIPPED_OR_FOCUSED\`, \`TAUTOLOGY_ASSERTION\`) and any surviving or uncovered \`CRITICAL\` mutants.
+2. Fix any \`CRITICAL\` test-theater findings (\`SELF_MOCKING_TARGET\`, \`ZERO_ASSERTION_TEST\`, \`ASSERTION_REMOVED_IN_DIFF\`, \`ASSERTION_WEAKENED_IN_DIFF\`, \`COMMENTED_OUT_ASSERTION\`, \`SWALLOWED_ERROR_IN_TEST\`, \`TEST_SKIPPED_OR_FOCUSED\`, \`TAUTOLOGY_ASSERTION\`) and any surviving or uncovered \`CRITICAL\` mutants.
 3. Re-run \`${cmd}\` until \`verdict=PASS\` before reporting done.
 `;
 }
@@ -38,7 +39,7 @@ function buildClaudeRule(global?: boolean): string {
   const cmd = global ? 'mutaprobe check' : 'npx --no-install mutaprobe check';
   return `# Automatic Test Integrity Verification
 
-After creating or modifying TypeScript/JavaScript source files or tests, automatically verify test quality before finishing (without waiting for the user to ask):
+After creating or modifying TypeScript/JavaScript or Python source files or tests, automatically verify test quality before finishing (without waiting for the user to ask):
 
 1. Prefer calling the \`verify_diff\` MCP tool, or run \`${cmd}\`.
 2. Fix any \`CRITICAL\` test-theater findings or surviving/uncovered \`CRITICAL\` mutants reported by \`mutaprobe\`.
@@ -47,19 +48,21 @@ After creating or modifying TypeScript/JavaScript source files or tests, automat
 }
 
 const COPILOT_INSTRUCTION = `---
-applyTo: "**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"
+applyTo: "**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,py}"
 ---
 
 # Automatic Test Integrity Verification
 
-After creating or modifying TypeScript/JavaScript source files or tests, automatically verify test quality before finishing (without waiting for the user to ask):
+After creating or modifying TypeScript/JavaScript or Python source files or tests, automatically verify test quality before finishing (without waiting for the user to ask):
 
 1. Prefer calling the \`verify_diff\` MCP tool, or run \`npx --no-install mutaprobe check\`.
 2. Fix any \`CRITICAL\` test-theater findings or surviving/uncovered \`CRITICAL\` mutants reported by \`mutaprobe\`.
 3. Re-run \`npx --no-install mutaprobe check\` until \`verdict=PASS\` before reporting done.
 `;
 
-const GHA_WORKFLOW = `name: mutaprobe
+function buildGhaWorkflow(): string {
+  const version = readPackageVersion();
+  return `name: mutaprobe
 
 on:
   pull_request:
@@ -86,17 +89,19 @@ jobs:
         env:
           GITHUB_BASE_REF: \${{ github.base_ref }}
         run: |
-          REPORT_PATH="\${RUNNER_TEMP:-/tmp}/mutaprobe-report.md"
-          npx --yes mutaprobe check --base "origin/\$GITHUB_BASE_REF" --max-mutants 0 --format markdown > "\$REPORT_PATH"
+          REPORT_PATH="\${RUNNER_TEMP:-\$(mktemp -d)}/mutaprobe-report.md"
+          echo "report_path=\$REPORT_PATH" >> "\$GITHUB_OUTPUT"
+          npx --yes mutaprobe@${version} check --base "origin/\$GITHUB_BASE_REF" --max-mutants 0 --format markdown > "\$REPORT_PATH"
           echo "exit_code=\$?" >> "\$GITHUB_OUTPUT"
           cat "\$REPORT_PATH"
       - name: Post sticky PR report
         uses: actions/github-script@v7
+        env:
+          MUTAPROBE_REPORT_PATH: \${{ steps.mutaprobe.outputs.report_path }}
         with:
           script: |
             const fs = require('fs');
-            const path = require('path');
-            const body = fs.readFileSync(path.join(process.env.RUNNER_TEMP || '/tmp', 'mutaprobe-report.md'), 'utf8');
+            const body = fs.readFileSync(process.env.MUTAPROBE_REPORT_PATH, 'utf8');
             try {
               const { data: comments } = await github.rest.issues.listComments({
                 owner: context.repo.owner,
@@ -128,6 +133,7 @@ jobs:
           MUTAPROBE_EXIT_CODE: \${{ steps.mutaprobe.outputs.exit_code }}
         run: exit "\$MUTAPROBE_EXIT_CODE"
 `;
+}
 
 export type HookAgent = 'claude' | 'cursor' | 'codex' | 'antigravity' | 'copilot';
 
@@ -145,16 +151,6 @@ export interface InitOptions {
   mutate?: boolean;
   global?: boolean;
   homeDir?: string;
-}
-
-function readPackageVersion(): string {
-  try {
-    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json');
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-    return pkg.version ?? '0.1.0';
-  } catch {
-    return '0.1.0';
-  }
 }
 
 function loadBundledSkill(): string {
@@ -332,7 +328,7 @@ export async function runInit(options: InitOptions): Promise<string[]> {
   }
 
   if (!isGlobal && (all || options.gha)) {
-    writeFileSafe(path.join(cwd, '.github', 'workflows', 'mutaprobe.yml'), GHA_WORKFLOW);
+    writeFileSafe(path.join(cwd, '.github', 'workflows', 'mutaprobe.yml'), buildGhaWorkflow());
     written.push('.github/workflows/mutaprobe.yml');
   }
 
@@ -458,7 +454,7 @@ export async function runCursorStopHook(options: {
 const HELP = `mutaprobe — sub-second Mutant Schemata & AI test-theater detector
 
 Usage:
-  mutaprobe [check] [options]   Run static test-theater audit + Mutant Schemata (Vitest/Node/Bun/Jest)
+  mutaprobe [check] [options]   Run static test-theater audit + Mutant Schemata (Vitest/Node/Bun/Jest/Python)
   mutaprobe audit [options]     Run <100ms runner-agnostic static AI test-theater audit only
   mutaprobe init [flags]        Install agent Stop hooks, rules, SKILL.md, MCP config, or GitHub Action
   mutaprobe mcp                 Start 2-tool stdio JSON-RPC 2.0 MCP server
@@ -468,10 +464,16 @@ Options (check / audit):
   --staged                      Inspect staged git changes only
   --files <path>                Explicit file(s) to check (repeatable)
   --ignore <glob>               Ignore matching path/glob (repeatable; also reads .mutaprobeignore)
-  --runner <name>               Test runner: auto | vitest | node | bun | jest (default: auto)
+  --runner <name>               Test runner: auto | vitest | node | bun | jest | python | pytest (default: auto)
   --max-mutants <n>             Max mutants to test (default 30; 0 = unlimited)
   --strict                      Also fail on HIGH-tier boundary/logic survivors & weak assertions
-  --format <fmt>                Output format: text | json | markdown | hook (default: text)
+  --format <fmt>                Output format: text | json | markdown | hook | sarif (default: text)
+  --sarif-out <path>            Also write a SARIF 2.1.0 report to <path> (for GitHub Code Scanning)
+  --no-cache                    Disable incremental .git/mutaprobe-cache.json mutant cache
+  --baseline <path>             Compare score against a baseline snapshot JSON file
+  --write-baseline <path>       Save current run metrics as a baseline snapshot JSON file
+  --ratchet                     Gate on score regression below --baseline (plus critical test theater)
+  --min-score <0..100>          Fail if Test Truth Score is below threshold
   --hook                        Run in <100ms agent Stop hook mode (works with --agent)
   --agent <name>                Hook protocol: claude | cursor | codex | antigravity | copilot (default: claude)
   --cursor-hook                 Alias for --hook --agent cursor
@@ -535,6 +537,12 @@ async function main(): Promise<void> {
         'max-mutants': { type: 'string' },
         strict: { type: 'boolean', default: false },
         format: { type: 'string', default: 'text' },
+        'sarif-out': { type: 'string' },
+        'no-cache': { type: 'boolean', default: false },
+        baseline: { type: 'string' },
+        'write-baseline': { type: 'string' },
+        ratchet: { type: 'boolean', default: false },
+        'min-score': { type: 'string' },
         hook: { type: 'boolean', default: false },
         agent: { type: 'string', default: 'claude' },
         'cursor-hook': { type: 'boolean', default: false },
@@ -629,11 +637,11 @@ async function main(): Promise<void> {
 
   if (command === 'audit' || command === 'check') {
     const format = values.format as ReportFormat;
-    if (!['text', 'json', 'markdown', 'hook'].includes(format)) {
-      console.error(`Invalid --format "${format}". Expected text | json | markdown | hook.`);
+    if (!['text', 'json', 'markdown', 'hook', 'sarif'].includes(format)) {
+      console.error(`Invalid --format "${format}". Expected text | json | markdown | hook | sarif.`);
       process.exit(EXIT_CODES.CONFIG_ERROR);
     }
-    const mode = values.files && values.files.length > 0
+    const mode: DiffMode = values.files && values.files.length > 0
       ? 'files'
       : values.base
         ? 'range'
@@ -650,19 +658,53 @@ async function main(): Promise<void> {
       process.exit(EXIT_CODES.CONFIG_ERROR);
     }
 
-    const runner = values.runner as 'auto' | 'vitest' | 'node' | 'bun' | 'jest';
-    if (!['auto', 'vitest', 'node', 'bun', 'jest'].includes(runner)) {
-      console.error(`Invalid --runner "${runner}". Expected auto | vitest | node | bun | jest.`);
+    let minScore: number | undefined;
+    if (values['min-score'] !== undefined) {
+      minScore = Number(values['min-score']);
+      if (!Number.isInteger(minScore) || minScore < 0 || minScore > 100) {
+        console.error(`Invalid --min-score "${values['min-score']}". Expected an integer between 0 and 100.`);
+        process.exit(EXIT_CODES.CONFIG_ERROR);
+      }
+    }
+
+    if (values.ratchet && !values.baseline) {
+      console.error('Invalid flags: --ratchet requires --baseline <path> (initialize one with --write-baseline <path>).');
       process.exit(EXIT_CODES.CONFIG_ERROR);
     }
 
-    const { formatReport, runAudit, runCheck } = await import('./index.js');
+    const runner = values.runner as 'auto' | 'vitest' | 'node' | 'bun' | 'jest' | 'python' | 'pytest';
+    if (!['auto', 'vitest', 'node', 'bun', 'jest', 'python', 'pytest'].includes(runner)) {
+      console.error(`Invalid --runner "${runner}". Expected auto | vitest | node | bun | jest | python | pytest.`);
+      process.exit(EXIT_CODES.CONFIG_ERROR);
+    }
+
+    const { formatReport, formatSarif, runAudit, runCheck } = await import('./index.js');
+    const sharedOpts = {
+      cwd,
+      mode,
+      baseRef: values.base,
+      files: values.files,
+      ignore: values.ignore,
+      strict: values.strict,
+      baselinePath: values.baseline,
+      writeBaselinePath: values['write-baseline'],
+      ratchet: values.ratchet,
+      minScore,
+    };
     const report =
       command === 'audit'
-        ? await runAudit({ cwd, mode, baseRef: values.base, files: values.files, ignore: values.ignore, strict: values.strict })
-        : await runCheck({ cwd, mode, baseRef: values.base, files: values.files, ignore: values.ignore, runner, maxMutants, strict: values.strict });
+        ? await runAudit(sharedOpts)
+        : await runCheck({ ...sharedOpts, runner, maxMutants, noCache: values['no-cache'] });
 
-    await flushAndExit(report.exitCode, formatReport(report, format));
+    if (values['sarif-out']) {
+      const outPath = path.resolve(cwd, values['sarif-out']);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, `${formatSarif(report, readPackageVersion())}\n`);
+    }
+
+    const output =
+      format === 'sarif' ? formatSarif(report, readPackageVersion()) : formatReport(report, format);
+    await flushAndExit(report.exitCode, output);
   }
 
   console.error(`Unknown command "${command}". Run "mutaprobe --help" for usage.`);
