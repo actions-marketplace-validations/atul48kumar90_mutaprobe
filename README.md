@@ -65,17 +65,13 @@ npx mutaprobe init --all
 ### Example Output
 
 ```text
-mutaprobe FAIL  score=40%  mutants=2/5 killed (2 survived, 1 uncovered)  theater=1  time=557ms
+mutaprobe FAIL  score=33%  mutants=1/3 killed (1 survived, 1 uncovered)  theater=1  time=355ms
 
 Test-Theater Findings:
   [HIGH] tests/auth.test.ts:5  WEAK_ASSERTION_ONLY
     Test only asserts existence/non-throw (e.g. toBeDefined, not.toThrow) without checking concrete values or behavior.
 
 Surviving / Uncovered Mutants:
-  [CRITICAL] SURVIVED  src/auth.ts:15  (GUARD_FORCE_FALSE)
-    - !user.isAdmin
-    + false
-    fix: Guard `if (!user.isAdmin)` survived being forced false — add a test where `!user.isAdmin` is true and assert the guarded behavior runs.
   [CRITICAL] NO_COVERAGE  src/auth.ts:16  (THROW_DROP)
     - throw new Error('Forbidden');
     + {}

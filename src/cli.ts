@@ -6,8 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { sliceGitDiff } from './diff.js';
-import { EXIT_CODES, formatReport, runAudit, runCheck, type ReportFormat } from './index.js';
-import { startMcpServer } from './mcp.js';
+import { EXIT_CODES } from './types.js';
+import type { ReportFormat } from './index.js';
 
 const HOOK_COMMAND = 'npx --no-install mutaprobe check --hook';
 const CURSOR_HOOK_COMMAND = 'npx --no-install mutaprobe check --hook --agent cursor';
@@ -283,6 +283,7 @@ export async function runClaudeStopHook(options: {
     return { exitCode: EXIT_CODES.PASS, output: '' };
   }
 
+  const { formatReport, runAudit, runCheck } = await import('./index.js');
   const report = mutate
     ? await runCheck({ cwd, mode: 'working', strict, hookMode: true, maxMutants: 20 })
     : await runAudit({ cwd, mode: 'working', strict, hookMode: true });
@@ -476,6 +477,7 @@ async function main(): Promise<void> {
   const cwd = process.cwd();
 
   if (command === 'mcp') {
+    const { startMcpServer } = await import('./mcp.js');
     startMcpServer(cwd);
     return;
   }
@@ -559,6 +561,7 @@ async function main(): Promise<void> {
       process.exit(EXIT_CODES.CONFIG_ERROR);
     }
 
+    const { formatReport, runAudit, runCheck } = await import('./index.js');
     const report =
       command === 'audit'
         ? await runAudit({ cwd, mode, baseRef: values.base, files: values.files, strict: values.strict })
