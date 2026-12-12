@@ -88,14 +88,15 @@ export class VitestAdapter implements RunnerAdapter {
   private vitest: Vitest | null = null;
   private specByFile = new Map<string, TestSpecification>();
   private testDurationsMs = new Map<string, number>();
+  private maxBaselineHitCount = 0;
+  private activePlan: SchemataPlan | null = null;
+  private activeCwd = '';
 
   async detect(cwd: string): Promise<boolean> {
     return detectVitest(cwd);
   }
 
-  async runBaseline(plan: SchemataPlan, options: RunnerOptions): Promise<BaselineResult> {
-    const startMs = performance.now();
-    const { cwd } = options;
+  private async bootVitest(plan: SchemataPlan, cwd: string): Promise<TestSpecification[]> {
     const setupFile = resolveSetupFilePath();
     const { createVitest } = await loadVitestNode(cwd);
 
@@ -115,32 +116,38 @@ export class VitestAdapter implements RunnerAdapter {
     };
 
     const noopReporter = { onInit() {}, onFinished() {} };
+    const vitestOpts = {
+      root: cwd,
+      watch: false,
+      bail: 0,
+      coverage: { enabled: false },
+      reporters: [noopReporter as any],
+      silent: true,
+      onConsoleLog: () => false,
+      pool: 'threads',
+      maxWorkers: 1,
+      minWorkers: 1,
+      related: [...filesByAbs.keys()],
+    };
+    const viteOverrides = {
+      plugins: [prePlugin],
+      server: { fs: { allow: [cwd, path.dirname(setupFile)] } },
+    };
 
-    const vitest = await createVitest(
-      'test',
-      {
-        root: cwd,
-        watch: false,
-        bail: 0,
-        coverage: { enabled: false },
-        reporters: [noopReporter as any],
-        silent: true,
-        onConsoleLog: () => false,
-        pool: 'threads',
-        maxWorkers: 1,
-        minWorkers: 1,
-      },
-      {
-        plugins: [prePlugin],
-        server: { fs: { allow: [cwd, path.dirname(setupFile)] } },
-      },
-    );
+    let vitest: Vitest;
+    try {
+      vitest = await createVitest('test', vitestOpts, viteOverrides);
+    } catch {
+      vitest = await createVitest('test', { ...vitestOpts, config: false }, viteOverrides);
+    }
 
     this.vitest = vitest;
     vitest.provide('mutaprobeActiveMutant' as never, 0 as never);
+    vitest.provide('mutaprobeHitLimit' as never, 0 as never);
 
     for (const project of vitest.projects) {
       project.provide('mutaprobeActiveMutant' as never, 0 as never);
+      project.provide('mutaprobeHitLimit' as never, 0 as never);
       const existing = Array.isArray(project.config.setupFiles)
         ? project.config.setupFiles
         : project.config.setupFiles
@@ -155,11 +162,40 @@ export class VitestAdapter implements RunnerAdapter {
       await vitest.init();
     }
 
-    const specs = await vitest.globTestSpecifications();
+    let specs = await vitest.getRelevantTestSpecifications();
+    if (specs.length === 0) {
+      specs = await vitest.globTestSpecifications();
+    }
     this.specByFile.clear();
     for (const spec of specs) {
       this.specByFile.set(path.resolve(spec.moduleId), spec);
     }
+    return specs;
+  }
+
+  private async closeWithTimeout(instance: Vitest, timeoutMs = 1500): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        instance.close().catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async runBaseline(plan: SchemataPlan, options: RunnerOptions): Promise<BaselineResult> {
+    const startMs = performance.now();
+    const { cwd } = options;
+    this.activePlan = plan;
+    this.activeCwd = cwd;
+
+    const specs = await this.bootVitest(plan, cwd);
+    const vitest = this.vitest!;
 
     if (specs.length === 0) {
       return {
@@ -182,6 +218,7 @@ export class VitestAdapter implements RunnerAdapter {
     const hitMap = new Map<number, TestRef[]>();
     const hitDedup = new Map<number, Set<string>>();
     this.testDurationsMs.clear();
+    this.maxBaselineHitCount = 0;
 
     let baselineOk = runResult.unhandledErrors.length === 0;
     const failedTests: string[] = [];
@@ -199,6 +236,9 @@ export class VitestAdapter implements RunnerAdapter {
         this.testDurationsMs.set(makeTestKey(modFile, testCase.name), dur);
 
         const meta = testCase.meta() as Record<string, unknown>;
+        if (typeof meta.mutaprobeHitCount === 'number' && meta.mutaprobeHitCount > this.maxBaselineHitCount) {
+          this.maxBaselineHitCount = meta.mutaprobeHitCount;
+        }
         const hits = meta.mutaprobeHits;
         if (Array.isArray(hits)) {
           for (const rawId of hits) {
@@ -238,101 +278,126 @@ export class VitestAdapter implements RunnerAdapter {
     coveringTests: TestRef[],
     options: RunnerOptions,
   ): Promise<MutantOutcome> {
-    if (!this.vitest) {
+    if (!this.activePlan) {
       throw new Error('VitestAdapter.runBaseline must be called before runMutant.');
     }
     if (coveringTests.length === 0) {
       return { mutant, status: 'NO_COVERAGE', coveringTests: [], durationMs: 0 };
     }
 
-    const startMs = performance.now();
-    const vitest = this.vitest;
-
-    const coveringFiles = [...new Set(coveringTests.map((t) => path.resolve(t.file)))];
-    const specs: TestSpecification[] = [];
-    for (const f of coveringFiles) {
-      const spec = this.specByFile.get(f);
-      if (spec) specs.push(spec);
+    // Lazily reboot warm Vitest instance if a previous mutant wedged the worker via timeout
+    if (!this.vitest) {
+      await this.bootVitest(this.activePlan, this.activeCwd);
     }
-    if (specs.length === 0) {
+
+    const startMs = performance.now();
+    const vitest = this.vitest!;
+
+    const testsByFile = new Map<string, { spec: TestSpecification; tests: TestRef[]; estMs: number }>();
+    for (const ref of coveringTests) {
+      const absFile = path.resolve(ref.file);
+      const spec = this.specByFile.get(absFile);
+      if (!spec) continue;
+      let bucket = testsByFile.get(absFile);
+      if (!bucket) {
+        bucket = { spec, tests: [], estMs: 0 };
+        testsByFile.set(absFile, bucket);
+      }
+      bucket.tests.push(ref);
+      bucket.estMs += this.testDurationsMs.get(makeTestKey(absFile, ref.name)) ?? 50;
+    }
+
+    const orderedBuckets = [...testsByFile.values()].sort((a, b) => a.estMs - b.estMs);
+    if (orderedBuckets.length === 0) {
       return { mutant, status: 'NO_COVERAGE', coveringTests, durationMs: 0 };
+    }
+
+    const hitLimit = Math.max(50000, this.maxBaselineHitCount * 5);
+    vitest.provide('mutaprobeActiveMutant' as never, mutant.id as never);
+    vitest.provide('mutaprobeHitLimit' as never, hitLimit as never);
+    for (const project of vitest.projects) {
+      project.provide('mutaprobeActiveMutant' as never, mutant.id as never);
+      project.provide('mutaprobeHitLimit' as never, hitLimit as never);
     }
 
     const multiplier = options.timeoutMultiplier ?? 5;
     const minTimeoutMs = options.minTimeoutMs ?? 3000;
-    let baselineSumMs = 0;
-    for (const ref of coveringTests) {
-      baselineSumMs += this.testDurationsMs.get(makeTestKey(path.resolve(ref.file), ref.name)) ?? 50;
-    }
-    const timeoutMs = Math.max(minTimeoutMs, Math.ceil(baselineSumMs * multiplier));
-
-    const pattern = new RegExp(coveringTests.map((t) => escapeRegExp(t.name)).join('|'));
-    vitest.provide('mutaprobeActiveMutant' as never, mutant.id as never);
-    for (const project of vitest.projects) {
-      project.provide('mutaprobeActiveMutant' as never, mutant.id as never);
-      project.config.testNamePattern = pattern;
-      project.config.bail = 1;
-      project.config.testTimeout = timeoutMs;
-    }
-
     const savedExitCode = process.exitCode;
-    let timedOut = false;
-    let timer: NodeJS.Timeout | undefined;
+    let totalExecuted = 0;
+
     try {
-      vitest.state.clearErrors();
-      const coveringFileSet = new Set(coveringFiles);
-      const runPromise = vitest.runTestSpecifications(specs, false);
-      const timeoutPromise = new Promise<'TIMEOUT'>((resolve) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          void vitest.cancelCurrentRun('keyboard-input');
-          resolve('TIMEOUT');
-        }, timeoutMs + 500);
-      });
+      for (const bucket of orderedBuckets) {
+        const timeoutMs = Math.max(minTimeoutMs, Math.ceil(bucket.estMs * multiplier));
+        const pattern =
+          bucket.tests.length <= 20
+            ? new RegExp(bucket.tests.map((t) => escapeRegExp(t.name)).join('|'))
+            : undefined;
 
-      const outcome = await Promise.race([runPromise, timeoutPromise]);
-      if (timer) clearTimeout(timer);
-
-      const durationMs = Math.round(performance.now() - startMs);
-      if (timedOut || outcome === 'TIMEOUT') {
-        return { mutant, status: 'KILLED_TIMEOUT', coveringTests, durationMs };
-      }
-      if (outcome.unhandledErrors.length > 0) {
-        return { mutant, status: 'KILLED', coveringTests, durationMs };
-      }
-
-      let executedTests = 0;
-      for (const mod of outcome.testModules) {
-        if (!coveringFileSet.has(path.resolve(mod.moduleId))) continue;
-        for (const tc of mod.children.allTests()) {
-          const res = tc.result();
-          if (res.state === 'passed' || res.state === 'failed') executedTests += 1;
-          if (res.state === 'failed') {
-            const isTimeoutErr = res.errors?.some((e) =>
-              /timed out|timeout/i.test(String(e.message ?? '')),
-            );
-            return {
-              mutant,
-              status: isTimeoutErr ? 'KILLED_TIMEOUT' : 'KILLED',
-              killedBy: { file: path.resolve(mod.moduleId), name: tc.fullName },
-              coveringTests,
-              durationMs,
-            };
-          }
+        for (const project of vitest.projects) {
+          project.config.testNamePattern = pattern;
+          project.config.bail = 1;
+          project.config.testTimeout = timeoutMs;
         }
-        if (!mod.ok()) {
+
+        vitest.state.clearErrors();
+        const fileId = path.resolve(bucket.spec.moduleId);
+        let timedOut = false;
+        let timer: NodeJS.Timeout | undefined;
+        const runPromise = vitest.runTestSpecifications([bucket.spec], false);
+        const timeoutPromise = new Promise<'TIMEOUT'>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            void vitest.cancelCurrentRun('keyboard-input');
+            resolve('TIMEOUT');
+          }, timeoutMs + 500);
+        });
+
+        const outcome = await Promise.race([runPromise, timeoutPromise]);
+        if (timer) clearTimeout(timer);
+
+        const durationMs = Math.round(performance.now() - startMs);
+        if (timedOut || outcome === 'TIMEOUT') {
+          // Tear down wedged worker so the next mutant gets a clean warm instance
+          const wedged = this.vitest;
+          this.vitest = null;
+          if (wedged) await this.closeWithTimeout(wedged, 500);
+          return { mutant, status: 'KILLED_TIMEOUT', coveringTests, durationMs };
+        }
+        if (outcome.unhandledErrors.length > 0) {
           return { mutant, status: 'KILLED', coveringTests, durationMs };
+        }
+
+        for (const mod of outcome.testModules) {
+          if (path.resolve(mod.moduleId) !== fileId) continue;
+          for (const tc of mod.children.allTests()) {
+            const res = tc.result();
+            if (res.state === 'passed' || res.state === 'failed') totalExecuted += 1;
+            if (res.state === 'failed') {
+              const isTimeoutErr = res.errors?.some((e) =>
+                /__MP_HIT_LIMIT__|timed out|timeout/i.test(String(e.message ?? '')),
+              );
+              return {
+                mutant,
+                status: isTimeoutErr ? 'KILLED_TIMEOUT' : 'KILLED',
+                killedBy: { file: fileId, name: tc.fullName },
+                coveringTests,
+                durationMs,
+              };
+            }
+          }
+          if (!mod.ok()) {
+            return { mutant, status: 'KILLED', coveringTests, durationMs };
+          }
         }
       }
 
       return {
         mutant,
-        status: executedTests > 0 ? 'SURVIVED' : 'INCONCLUSIVE',
+        status: totalExecuted > 0 ? 'SURVIVED' : 'INCONCLUSIVE',
         coveringTests,
-        durationMs,
+        durationMs: Math.round(performance.now() - startMs),
       };
     } finally {
-      if (timer) clearTimeout(timer);
       process.exitCode = savedExitCode;
     }
   }
@@ -341,7 +406,7 @@ export class VitestAdapter implements RunnerAdapter {
     if (this.vitest) {
       const v = this.vitest;
       this.vitest = null;
-      await v.close();
+      await this.closeWithTimeout(v, 1500);
     }
   }
 }

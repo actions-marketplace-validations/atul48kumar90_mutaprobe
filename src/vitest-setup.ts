@@ -2,16 +2,19 @@ import { afterEach, beforeEach, inject } from 'vitest';
 
 const g = globalThis as Record<string, any>;
 
-function readActiveMutant(): number {
+function readProvided<T>(key: string, fallback: T): T {
   try {
-    const val = inject('mutaprobeActiveMutant' as never) as number | undefined;
-    return typeof val === 'number' ? val : 0;
+    const val = inject(key as never) as T | undefined;
+    return val !== undefined ? val : fallback;
   } catch {
-    return 0;
+    return fallback;
   }
 }
 
-g.__MP_M__ = readActiveMutant();
+g.__MP_M__ = readProvided<number>('mutaprobeActiveMutant', 0);
+g.__MP_LIM__ = readProvided<number>('mutaprobeHitLimit', 0);
+g.__MP_C__ = 0;
+g.__MP_BC__ = 0;
 
 let currentHits = new Set<number>();
 
@@ -20,12 +23,17 @@ g.__MP_HIT__ = (id: number) => {
 };
 
 beforeEach(() => {
-  g.__MP_M__ = readActiveMutant();
+  g.__MP_M__ = readProvided<number>('mutaprobeActiveMutant', 0);
+  g.__MP_LIM__ = readProvided<number>('mutaprobeHitLimit', 0);
+  g.__MP_C__ = 0;
+  g.__MP_BC__ = 0;
   currentHits = new Set<number>();
 });
 
 afterEach((ctx) => {
   if (g.__MP_M__ === 0 && currentHits.size > 0) {
-    (ctx.task.meta as Record<string, unknown>).mutaprobeHits = [...currentHits];
+    const meta = ctx.task.meta as Record<string, unknown>;
+    meta.mutaprobeHits = [...currentHits];
+    meta.mutaprobeHitCount = g.__MP_BC__ || 0;
   }
 });

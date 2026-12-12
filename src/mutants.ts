@@ -452,8 +452,8 @@ export function emitSchemataForFile(
   }
 
   const helper = isTs
-    ? `\nfunction __MP_H__(i: number){if((globalThis as any).__MP_M__===0)(globalThis as any).__MP_HIT__?.(i);}\n`
-    : `\nfunction __MP_H__(i){if(globalThis.__MP_M__===0)globalThis.__MP_HIT__?.(i);}\n`;
+    ? `\nfunction __MP_H__(i: number){const g=globalThis as any;if(g.__MP_M__===0){g.__MP_HIT__?.(i);g.__MP_BC__=(g.__MP_BC__||0)+1;}else if(g.__MP_LIM__&&++g.__MP_C__>g.__MP_LIM__){throw new Error('__MP_HIT_LIMIT__');}}\n`
+    : `\nfunction __MP_H__(i){const g=globalThis;if(g.__MP_M__===0){g.__MP_HIT__?.(i);g.__MP_BC__=(g.__MP_BC__||0)+1;}else if(g.__MP_LIM__&&++g.__MP_C__>g.__MP_LIM__){throw new Error('__MP_HIT_LIMIT__');}}\n`;
   s.append(helper);
 
   const map = s.generateMap({
