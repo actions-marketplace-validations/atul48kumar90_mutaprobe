@@ -92,6 +92,24 @@ describe('diff-slicer', () => {
     ]);
   });
 
+  it('ignores deleted files (/dev/null) and handles multiple file hunks cleanly', () => {
+    const raw = [
+      'diff --git a/src/old.ts b/src/old.ts',
+      'deleted file mode 100644',
+      '--- a/src/old.ts',
+      '+++ /dev/null',
+      '@@ -1,2 +0,0 @@',
+      '-export const dead = 1;',
+      'diff --git a/src/live.ts b/src/live.ts',
+      '--- a/src/live.ts',
+      '+++ b/src/live.ts',
+      '@@ -1,0 +1,1 @@',
+      '+export const live = 2;',
+    ].join('\n');
+    const slice = parseUnifiedDiff(raw, '/repo', 'working');
+    expect(slice.sourceFiles.map((f) => f.relPath)).toEqual(['src/live.ts']);
+  });
+
   it('slices working, staged, untracked, and range diffs in a real git repo', async () => {
     const dir = makeTempRepo();
     try {
@@ -205,6 +223,23 @@ describe('theater-auditor', () => {
       removedLines: [],
     });
     expect(findings.filter((f) => f.ruleId === 'TAUTOLOGY_ASSERTION')).toHaveLength(2);
+  });
+
+  it('ignores unchanged test blocks outside addedLines and handles .resolves chains without flipping negation', () => {
+    const code = [
+      `it('old unchanged empty test', () => { const a = 1; });`,
+      `it('async resolves check', async () => {`,
+      `  await expect(Promise.resolve(42)).resolves.toBe(42);`,
+      `});`,
+    ].join('\n');
+    // Only lines 2-4 are in the diff; line 1 is untouched legacy code
+    const findings = auditTestFile({
+      relPath: 'tests/async.test.ts',
+      content: code,
+      addedLines: new Set([2, 3, 4]),
+      removedLines: [],
+    });
+    expect(findings).toEqual([]);
   });
 
   it('flags WEAK_ASSERTION_ONLY as HIGH when a test only checks existence/not.toThrow', () => {

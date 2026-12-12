@@ -143,7 +143,11 @@ export class VitestAdapter implements RunnerAdapter {
       project.config.setupFiles = [setupFile, ...existing];
     }
 
-    await vitest.init();
+    if (typeof (vitest as any).standalone === 'function') {
+      await (vitest as any).standalone();
+    } else {
+      await vitest.init();
+    }
 
     const specs = await vitest.globTestSpecifications();
     this.specByFile.clear();
