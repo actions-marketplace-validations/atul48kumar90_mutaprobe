@@ -32,6 +32,7 @@ const SNAPSHOT_MATCHERS = new Set([
   'toThrowErrorMatchingSnapshot',
   'toThrowErrorMatchingInlineSnapshot',
 ]);
+const TRIVIAL_STUB_VALUES = new Set(['true', 'false', 'null', 'undefined', '0', '1', '-1', "''", '""', '``']);
 const MOCK_STUB_METHODS = new Set([
   'mockReturnValue',
   'mockReturnValueOnce',
@@ -326,7 +327,7 @@ export function auditTestFile(file: {
           node.arguments.length >= 1
         ) {
           const stubVal = normalizeExprText(sf, node.arguments[0]);
-          if (stubVal) mockStubbedValues.add(stubVal);
+          if (stubVal && !TRIVIAL_STUB_VALUES.has(stubVal)) mockStubbedValues.add(stubVal);
         }
         if (ts.isIdentifier(expr)) {
           if (

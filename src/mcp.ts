@@ -1,6 +1,4 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { readPackageVersion, resolveContainedPath } from './exec.js';
 import { formatReport, runAudit, runCheck } from './index.js';
 
 export interface JsonRpcRequest {
@@ -17,23 +15,13 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string };
 }
 
-function readPackageVersion(): string {
-  try {
-    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json');
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-    return pkg.version ?? '0.1.0';
-  } catch {
-    return '0.1.0';
-  }
-}
-
 const SERVER_VERSION = readPackageVersion();
 
 const TOOLS = [
   {
     name: 'audit_tests',
     description:
-      'Run <100ms static AST audit on changed TS/JS tests to catch self-mocking, zero-assertion tests, deleted/commented assertions, swallowed errors, skips, tautologies, and weak/mock-only assertions.',
+      'Run <100ms static AST audit on changed TS/JS & Python tests to catch self-mocking, zero-assertion tests, deleted/weakened/commented assertions, swallowed errors, skips, tautologies, mock-echo/mock-only, snapshot-only, and weak assertions.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -130,7 +118,15 @@ export async function handleMcpRequest(
         ['auto', 'vitest', 'node', 'bun', 'jest', 'python', 'pytest'].includes(rawRunner) ? rawRunner : 'auto'
       ) as 'auto' | 'vitest' | 'node' | 'bun' | 'jest' | 'python' | 'pytest';
       const noCache = Boolean(args.noCache);
-      const baselinePath = typeof args.baseline === 'string' ? args.baseline : undefined;
+      const rawBaseline = typeof args.baseline === 'string' ? args.baseline : undefined;
+      if (rawBaseline !== undefined && !resolveContainedPath(cwd, rawBaseline)) {
+        return {
+          jsonrpc: '2.0',
+          id: req.id,
+          error: { code: -32602, message: 'Invalid baseline path: must stay within workspace root.' },
+        };
+      }
+      const baselinePath = rawBaseline;
       const ratchet = Boolean(args.ratchet);
       const minScore =
         typeof args.minScore === 'number' &&

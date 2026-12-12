@@ -1,8 +1,9 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isIgnoredPath, isTestFile, loadIgnorePatterns, normalizePosix } from './diff.js';
+import { mapWithConcurrency, spawnWithTimeout } from './exec.js';
 import type {
   BaselineResult,
   MutantOperatorId,
@@ -17,7 +18,6 @@ import type {
 } from './types.js';
 import type { RunnerAdapter, RunnerOptions } from './vitest.js';
 
-const MAX_STDIO_BYTES = 1024 * 1024;
 const DEFAULT_CONCURRENCY = Math.max(1, Math.min(4, os.cpus().length || 2));
 const PY_SKIP_DIRS = new Set([
   '.git',
@@ -844,79 +844,6 @@ function readHitsFile(hitsFile: string): number[] {
   }
 }
 
-function spawnPy(input: {
-  command: string;
-  args: string[];
-  cwd: string;
-  env: Record<string, string | undefined>;
-  timeoutMs: number;
-}): Promise<{ exitCode: number; timedOut: boolean; stdout: string; stderr: string; durationMs: number }> {
-  const start = performance.now();
-  return new Promise((resolve, reject) => {
-    const child = spawn(input.command, input.args, {
-      cwd: input.cwd,
-      env: { ...process.env, ...input.env },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let settled = false;
-
-    child.stdout?.on('data', (chunk) => {
-      if (stdout.length < MAX_STDIO_BYTES) stdout += String(chunk).slice(0, MAX_STDIO_BYTES - stdout.length);
-    });
-    child.stderr?.on('data', (chunk) => {
-      if (stderr.length < MAX_STDIO_BYTES) stderr += String(chunk).slice(0, MAX_STDIO_BYTES - stderr.length);
-    });
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-    }, input.timeoutMs);
-    timer.unref?.();
-
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    });
-
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        exitCode: code ?? (timedOut ? 137 : 1),
-        timedOut,
-        stdout,
-        stderr,
-        durationMs: Math.round(performance.now() - start),
-      });
-    });
-  });
-}
-
-async function mapPool<T, R>(items: T[], concurrency: number, fn: (item: T, i: number) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let idx = 0;
-  const workers = Math.min(Math.max(1, concurrency), items.length);
-  await Promise.all(
-    Array.from({ length: workers }, async () => {
-      while (idx < items.length) {
-        const i = idx++;
-        out[i] = await fn(items[i], i);
-      }
-    }),
-  );
-  return out;
-}
-
 const PY_RUNNER_BOOTSTRAP = String.raw`
 import importlib.abc
 import importlib.machinery
@@ -968,10 +895,9 @@ if engine == "pytest":
     args = ["-q", "--tb=no", "-o", "addopts="]
     if bail:
         args.append("-x")
-    args.append(test_file)
+    args.extend(["--", test_file])
     sys.exit(int(pytest.main(args)))
 else:
-    import importlib.util
     import unittest
     loader = unittest.TestLoader()
     suite = loader.discover(start_dir=os.path.dirname(os.path.abspath(test_file)), pattern=os.path.basename(test_file))
@@ -979,8 +905,9 @@ else:
         runner = unittest.TextTestRunner(verbosity=0, failfast=bail)
         res = runner.run(suite)
         sys.exit(0 if res.wasSuccessful() else 1)
-    # Fallback for plain pytest-style def test_*() functions when pytest is not installed
     spec = importlib.util.spec_from_file_location("_mp_test_mod", os.path.abspath(test_file))
+    if spec is None or spec.loader is None:
+        sys.exit(1)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     failed = 0
@@ -1048,9 +975,9 @@ export class PythonTestAdapter implements RunnerAdapter {
     const testDurationsMs = new Map<string, number>();
     const timeoutMs = Math.max(30_000, options.minTimeoutMs ?? 30_000);
 
-    const runs = await mapPool(this.testFiles, this.concurrency, async (relFile, i) => {
+    const runs = await mapWithConcurrency(this.testFiles, this.concurrency, async (relFile, i) => {
       const hitsFile = path.join(this.tmpDir!, `hits-${i}.log`);
-      const res = await spawnPy({
+      const res = await spawnWithTimeout({
         command: this.pythonBin,
         args: ['-B', this.runnerPath, this.planPath, this.engine, '0', relFile],
         cwd: options.cwd,
@@ -1108,7 +1035,7 @@ export class PythonTestAdapter implements RunnerAdapter {
     for (const relFile of uniqueFiles) {
       const baseMs = this.baselineFileDurations.get(relFile) ?? 250;
       const timeoutMs = Math.max(minTimeout, Math.ceil(baseMs * multiplier));
-      const res = await spawnPy({
+      const res = await spawnWithTimeout({
         command: this.pythonBin,
         args: ['-B', this.runnerPath, this.planPath, this.engine, '1', relFile],
         cwd: options.cwd,

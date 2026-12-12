@@ -61,9 +61,27 @@ export class MutantCache {
       if (raw?.version !== CACHE_SCHEMA_VERSION || !raw.entries || typeof raw.entries !== 'object') {
         return;
       }
-      for (const [k, v] of Object.entries(raw.entries)) {
-        if (v && (v.status === 'KILLED' || v.status === 'KILLED_TIMEOUT')) {
-          this.entries.set(k, v);
+      let loaded = 0;
+      for (const k of Object.keys(raw.entries)) {
+        if (loaded >= MAX_CACHE_ENTRIES) break;
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        const v = raw.entries[k];
+        if (
+          v &&
+          typeof v === 'object' &&
+          (v.status === 'KILLED' || v.status === 'KILLED_TIMEOUT') &&
+          typeof v.ts === 'number' &&
+          Number.isFinite(v.ts)
+        ) {
+          const killedBy =
+            v.killedBy &&
+            typeof v.killedBy === 'object' &&
+            typeof v.killedBy.file === 'string' &&
+            typeof v.killedBy.name === 'string'
+              ? { file: v.killedBy.file.slice(0, 512), name: v.killedBy.name.slice(0, 512) }
+              : undefined;
+          this.entries.set(k, { status: v.status, killedBy, ts: v.ts });
+          loaded += 1;
         }
       }
     } catch {

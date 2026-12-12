@@ -582,4 +582,65 @@ describe('v0.3.0 CLI & MCP New Options', () => {
     expect(verify.inputSchema.properties.noCache.type).toBe('boolean');
     expect(verify.inputSchema.properties.minScore.type).toBe('number');
   });
+
+  it('rejects path-traversal baseline paths in MCP verify_diff', async () => {
+    const resp = await handleMcpRequest(
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'verify_diff', arguments: { baseline: '../../../etc/passwd' } },
+      },
+      process.cwd(),
+    );
+    expect(resp?.error?.code).toBe(-32602);
+    expect(resp?.error?.message).toContain('within workspace root');
+  });
+
+  it('rejects --ratchet without --baseline in CLI with CONFIG_ERROR', () => {
+    const cliPath = path.resolve(process.cwd(), 'dist', 'cli.js');
+    let code = 0;
+    let stderr = '';
+    try {
+      execFileSync(process.execPath, [cliPath, 'check', '--ratchet'], {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err: any) {
+      code = err.status;
+      stderr = String(err.stderr ?? '');
+    }
+    expect(code).toBe(4);
+    expect(stderr).toContain('--ratchet requires --baseline');
+  });
+
+  it('does NOT trigger MOCK_ECHO_ASSERTION on trivial boolean feature-flag stubs', () => {
+    const content = [
+      "import { it, expect, vi } from 'vitest';",
+      "it('allows access when flag enabled', () => {",
+      '  vi.mocked(flags.isEnabled).mockReturnValue(true);',
+      '  expect(canAccess({ role: "user" })).toBe(true);',
+      '});',
+    ].join('\n');
+    const findings = auditTestFile({
+      relPath: 'tests/access.test.ts',
+      content,
+      addedLines: new Set([2, 3, 4, 5]),
+      removedLines: [],
+    });
+    expect(findings.some((f) => f.ruleId === 'MOCK_ECHO_ASSERTION')).toBe(false);
+  });
+
+  it('hardens MutantCache against prototype pollution and malformed entries', () => {
+    const dir = makeTempDir('mutaprobe-cache-sec-');
+    initGitRepo(dir);
+    fs.writeFileSync(
+      path.join(dir, '.git', 'mutaprobe-cache.json'),
+      '{"version":"1","entries":{"__proto__":{"status":"KILLED","ts":1},"bad":{"status":"SURVIVED","ts":1},"ok":{"status":"KILLED","ts":123}}}',
+    );
+    const cache = new MutantCache(dir);
+    expect(({} as any).status).toBeUndefined();
+    expect(cache).toBeDefined();
+  });
 });

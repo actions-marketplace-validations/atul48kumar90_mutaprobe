@@ -1,10 +1,10 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { TestSpecification, Vitest } from 'vitest/node';
+import { spawnWithTimeout } from './exec.js';
 import type {
   BaselineResult,
   MutantOutcome,
@@ -171,64 +171,25 @@ function makeTestKey(file: string, name: string): string {
   return `${file}::${name}`;
 }
 
-function spawnVitestCli(input: {
-  bin: string;
-  args: string[];
-  cwd: string;
-  env: Record<string, string | undefined>;
-  timeoutMs: number;
-}): Promise<{ exitCode: number; timedOut: boolean; stdout: string; stderr: string; durationMs: number }> {
-  const start = performance.now();
-  return new Promise((resolve, reject) => {
-    const child = spawn(input.bin, input.args, {
-      cwd: input.cwd,
-      env: { ...process.env, ...input.env },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let settled = false;
-    const MAX_BYTES = 1024 * 1024;
-    child.stdout?.on('data', (c) => {
-      if (stdout.length < MAX_BYTES) stdout += String(c).slice(0, MAX_BYTES - stdout.length);
-    });
-    child.stderr?.on('data', (c) => {
-      if (stderr.length < MAX_BYTES) stderr += String(c).slice(0, MAX_BYTES - stderr.length);
-    });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-    }, input.timeoutMs);
-    timer.unref?.();
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        exitCode: code ?? (timedOut ? 137 : 1),
-        timedOut,
-        stdout,
-        stderr,
-        durationMs: Math.round(performance.now() - start),
-      });
-    });
-  });
-}
-
 function findLocalVitestBin(cwd: string): string | null {
   const localBin = path.join(cwd, 'node_modules', '.bin', 'vitest');
   return fs.existsSync(localBin) ? localBin : null;
+}
+
+function detectLegacyVitestHints(cwd: string): { environment?: string; globals?: boolean } {
+  for (const file of ['vitest.config.ts', 'vitest.config.mts', 'vitest.config.js', 'vitest.config.mjs', 'vite.config.ts']) {
+    const p = path.join(cwd, file);
+    if (!fs.existsSync(p)) continue;
+    try {
+      const text = fs.readFileSync(p, 'utf8');
+      const envMatch = /environment\s*:\s*['"](jsdom|happy-dom|node|edge-runtime)['"]/.exec(text);
+      const globals = /globals\s*:\s*true/.test(text);
+      return { environment: envMatch?.[1], globals };
+    } catch {
+      // ignore
+    }
+  }
+  return {};
 }
 
 export class VitestAdapter implements RunnerAdapter {
@@ -306,6 +267,7 @@ globalThis.__MP_HIT__ = (id) => {
 `,
     );
 
+    const hints = detectLegacyVitestHints(cwd);
     const configPath = path.join(dir, 'vitest.config.mjs');
     fs.writeFileSync(
       configPath,
@@ -325,6 +287,8 @@ export default {
   server: { fs: { allow: [${JSON.stringify(cwd)}, ${JSON.stringify(dir)}] } },
   test: {
     watch: false,
+    ${hints.environment ? `environment: ${JSON.stringify(hints.environment)},` : ''}
+    ${hints.globals ? 'globals: true,' : ''}
     setupFiles: [${JSON.stringify(setupPath)}],
     pool: 'forks',
     coverage: { enabled: false },
@@ -337,8 +301,8 @@ export default {
     this.cliFallbackConfigPath = configPath;
 
     const hitsFile = path.join(dir, 'baseline-hits.log');
-    const res = await spawnVitestCli({
-      bin,
+    const res = await spawnWithTimeout({
+      command: bin,
       args: ['run', '--config', configPath, '--silent'],
       cwd,
       env: { MUTAPROBE_ACTIVE_ID: '0', MUTAPROBE_HITS_FILE: hitsFile },
@@ -386,8 +350,8 @@ export default {
       options.minTimeoutMs ?? 3000,
       Math.ceil(this.cliFallbackBaselineMs * (options.timeoutMultiplier ?? 5)),
     );
-    const res = await spawnVitestCli({
-      bin: this.cliFallbackBin!,
+    const res = await spawnWithTimeout({
+      command: this.cliFallbackBin!,
       args: ['run', '--config', this.cliFallbackConfigPath!, '--bail=1', '--silent'],
       cwd: this.activeCwd,
       env: { MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '' },

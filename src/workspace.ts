@@ -38,8 +38,9 @@ function isPythonPath(relPath: string): boolean {
 
 export function findNearestPackageRoot(absFilePath: string, repoRoot: string, ecosystem: 'js' | 'python'): string {
   const normRoot = path.resolve(repoRoot);
+  const rootPrefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
   let dir = path.dirname(path.resolve(absFilePath));
-  while (dir.startsWith(normRoot) && dir !== normRoot) {
+  while (dir !== normRoot && dir.startsWith(rootPrefix)) {
     if (ecosystem === 'python') {
       if (PY_MARKER_FILES.some((f) => fs.existsSync(path.join(dir, f)))) {
         return dir;

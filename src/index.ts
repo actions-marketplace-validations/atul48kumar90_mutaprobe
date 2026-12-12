@@ -381,8 +381,23 @@ export async function runCheck(
   const fileCache = new Map<string, string>();
   const allMutants = await planMutants(slice.sourceFiles, { maxMutants, fileCache });
   if (allMutants.length === 0) {
-    const fin = finalizeVerdict({ theaterFindings, outcomes: [], strict, hookMode });
-    return makeReport(startMs, {
+    const preScore = computeTruthScore({
+      total: 0,
+      killed: 0,
+      timeout: 0,
+      theaterFindings: theaterFindings.filter((f) => f.tier === 'CRITICAL').length,
+    });
+    const baselineDelta = computeBaselineDelta(preScore, baselineSnapshot);
+    const fin = finalizeVerdict({
+      theaterFindings,
+      outcomes: [],
+      strict,
+      hookMode,
+      baselineDelta,
+      ratchet: options.ratchet,
+      minScore: options.minScore,
+    });
+    const report = makeReport(startMs, {
       verdict: fin.verdict === 'PASS' ? 'NO_EXECUTABLE_CHANGES' : fin.verdict,
       exitCode: fin.exitCode,
       truthScore: fin.truthScore,
@@ -391,7 +406,12 @@ export async function runCheck(
       filesScanned,
       theaterFindings,
       summary: fin.summary,
+      baselineDelta,
     });
+    if (options.writeBaselinePath) {
+      writeBaselineSnapshot(path.resolve(options.cwd, options.writeBaselinePath), report);
+    }
+    return report;
   }
 
   const mutantCache = new MutantCache(options.cwd, Boolean(options.noCache));

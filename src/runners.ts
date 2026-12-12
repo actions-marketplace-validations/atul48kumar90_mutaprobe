@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -6,6 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { isIgnoredPath, isPythonFile, isTestFile, loadIgnorePatterns, normalizePosix } from './diff.js';
+import { mapWithConcurrency, spawnWithTimeout } from './exec.js';
 import { detectPythonTests, PythonTestAdapter } from './python.js';
 import type {
   BaselineResult,
@@ -196,85 +196,6 @@ function readHitsFile(hitsFile: string): number[] {
   } catch {
     return [];
   }
-}
-
-const MAX_STDIO_BYTES = 1024 * 1024;
-
-function spawnWithTimeout(input: {
-  command: string;
-  args: string[];
-  cwd: string;
-  env: Record<string, string | undefined>;
-  timeoutMs: number;
-}): Promise<{ exitCode: number; timedOut: boolean; stdout: string; stderr: string; durationMs: number }> {
-  const start = performance.now();
-  return new Promise((resolve, reject) => {
-    const child = spawn(input.command, input.args, {
-      cwd: input.cwd,
-      env: { ...process.env, ...input.env },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let settled = false;
-
-    child.stdout?.on('data', (chunk) => {
-      if (stdout.length < MAX_STDIO_BYTES) stdout += String(chunk).slice(0, MAX_STDIO_BYTES - stdout.length);
-    });
-    child.stderr?.on('data', (chunk) => {
-      if (stderr.length < MAX_STDIO_BYTES) stderr += String(chunk).slice(0, MAX_STDIO_BYTES - stderr.length);
-    });
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-    }, input.timeoutMs);
-    timer.unref?.();
-
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    });
-
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        exitCode: code ?? (timedOut ? 137 : 1),
-        timedOut,
-        stdout,
-        stderr,
-        durationMs: Math.round(performance.now() - start),
-      });
-    });
-  });
-}
-
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  concurrency: number,
-  fn: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let nextIdx = 0;
-  const workerCount = Math.min(Math.max(1, concurrency), items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIdx < items.length) {
-        const idx = nextIdx++;
-        results[idx] = await fn(items[idx], idx);
-      }
-    }),
-  );
-  return results;
 }
 
 function resolveTypeScriptModuleUrl(): string {

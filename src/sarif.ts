@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { readPackageVersion } from './exec.js';
 import type { CheckReport, MutantOperatorId, Severity, TheaterRuleId } from './types.js';
 
 interface SarifRule {
@@ -92,7 +93,7 @@ function compact(text: string, maxLen = 120): string {
   return flat.length > maxLen ? `${flat.slice(0, maxLen - 1)}…` : flat;
 }
 
-export function formatSarif(report: CheckReport, version = '0.3.0'): string {
+export function formatSarif(report: CheckReport, version = readPackageVersion()): string {
   const rulesMap = new Map<string, SarifRule>();
 
   for (const [id, info] of Object.entries(THEATER_RULE_DESCRIPTIONS) as [
