@@ -27,11 +27,39 @@ const MOCK_ONLY_MATCHERS = new Set([
 const HELPER_ASSERT_RE = /^(assert|expect|verify|check)/i;
 const ASSERT_LINE_RE = /\b(expect\s*\(|assert\s*[.(]|expectTypeOf\s*\()/g;
 const COMMENTED_ASSERT_RE = /^\s*(\/\/|\/\*)\s*(await\s+)?(expect\s*\(|assert\s*[.(])/;
+const CONTEXT_ASSERT_METHODS = new Set([
+  'is',
+  'not',
+  'true',
+  'false',
+  'truthy',
+  'falsy',
+  'deepEqual',
+  'notDeepEqual',
+  'equal',
+  'notEqual',
+  'strictEqual',
+  'same',
+  'notSame',
+  'ok',
+  'notOk',
+  'throws',
+  'throwsAsync',
+  'notThrows',
+  'notThrowsAsync',
+  'regex',
+  'notRegex',
+  'like',
+  'pass',
+  'fail',
+  'snapshot',
+  'assert',
+]);
 
 function normalizeModuleStem(specifier: string): string {
   const base = path.posix.basename(specifier.replace(/\\/g, '/'));
   return base
-    .replace(/\.(test|spec)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i, '')
+    .replace(/\.(test|spec|e2e|integration)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i, '')
     .replace(/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i, '')
     .toLowerCase();
 }
@@ -105,11 +133,25 @@ export function auditTestFile(file: {
 
   const importedRelativeStems = new Set<string>();
   const importedAssertNames = new Set<string>();
+  const subjectImportedNames = new Set<string>();
   for (const stmt of sf.statements) {
     if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
       const spec = stmt.moduleSpecifier.text;
       if (spec.startsWith('.')) {
         importedRelativeStems.add(normalizeModuleStem(spec));
+        if (!/\b(helper|helpers|util|utils|assert|asserts|test-?utils?|spec-?helpers?|fixtures?)\b/i.test(spec)) {
+          const bindings = stmt.importClause?.namedBindings;
+          if (bindings && ts.isNamedImports(bindings)) {
+            for (const el of bindings.elements) {
+              subjectImportedNames.add(el.name.text);
+            }
+          } else if (bindings && ts.isNamespaceImport(bindings)) {
+            subjectImportedNames.add(bindings.name.text);
+          }
+          if (stmt.importClause?.name) {
+            subjectImportedNames.add(stmt.importClause.name.text);
+          }
+        }
       } else if (
         /^(node:)?assert(\/strict)?$/.test(spec) ||
         spec === 'uvu/assert' ||
@@ -174,35 +216,6 @@ export function auditTestFile(file: {
       }
     }
   }
-
-const CONTEXT_ASSERT_METHODS = new Set([
-  'is',
-  'not',
-  'true',
-  'false',
-  'truthy',
-  'falsy',
-  'deepEqual',
-  'notDeepEqual',
-  'equal',
-  'notEqual',
-  'strictEqual',
-  'same',
-  'notSame',
-  'ok',
-  'notOk',
-  'throws',
-  'throwsAsync',
-  'notThrows',
-  'notThrowsAsync',
-  'regex',
-  'notRegex',
-  'like',
-  'pass',
-  'fail',
-  'snapshot',
-  'assert',
-]);
 
   function inspectTestCallback(cb: ts.ArrowFunction | ts.FunctionExpression, testLine: number): void {
     let assertCount = 0;
@@ -273,7 +286,7 @@ const CONTEXT_ASSERT_METHODS = new Set([
             importedAssertNames.has(expr.text)
           ) {
             assertCount += 1;
-          } else if (HELPER_ASSERT_RE.test(expr.text)) {
+          } else if (HELPER_ASSERT_RE.test(expr.text) && !subjectImportedNames.has(expr.text)) {
             assertCount += 1;
             hasHelperAssert = true;
           }
@@ -291,10 +304,14 @@ const CONTEXT_ASSERT_METHODS = new Set([
             isCtxAssert ||
             (ts.isIdentifier(expr.expression) &&
               (expr.expression.text === 'assert' || importedAssertNames.has(expr.expression.text))) ||
-            expr.name.text === 'should'
+            expr.name.text === 'should' ||
+            expr.name.text === 'expect'
           ) {
             assertCount += 1;
-          } else if (HELPER_ASSERT_RE.test(expr.name.text)) {
+          } else if (
+            HELPER_ASSERT_RE.test(expr.name.text) &&
+            !(ts.isIdentifier(expr.expression) && subjectImportedNames.has(expr.expression.text))
+          ) {
             assertCount += 1;
             hasHelperAssert = true;
           }
@@ -354,8 +371,8 @@ const CONTEXT_ASSERT_METHODS = new Set([
       if (
         ts.isPropertyAccessExpression(expr) &&
         ts.isIdentifier(expr.expression) &&
-        (expr.expression.text === 'vi' || expr.expression.text === 'jest') &&
-        expr.name.text === 'mock' &&
+        (((expr.expression.text === 'vi' || expr.expression.text === 'jest') && expr.name.text === 'mock') ||
+          (expr.expression.text === 'mock' && expr.name.text === 'module')) &&
         node.arguments.length >= 1 &&
         ts.isStringLiteral(node.arguments[0]) &&
         addedLines.has(line)

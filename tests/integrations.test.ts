@@ -81,23 +81,36 @@ describe('integrations (Stop hook, MCP server, init)', () => {
       const written1 = await runInit({ cwd: dir, all: true });
       expect(written1).toEqual([
         '.claude/settings.local.json',
+        '.claude/rules/mutaprobe.md',
         '.cursor/hooks.json',
+        '.cursor/rules/mutaprobe.mdc',
         '.codex/hooks.json',
         '.codex/config.toml',
         '.agents/hooks.json',
         '.agents/mcp_config.json',
         '.github/hooks/mutaprobe.json',
+        '.github/instructions/mutaprobe.instructions.md',
         '.agents/skills/mutaprobe/SKILL.md',
         '.mcp.json',
         '.github/workflows/mutaprobe.yml',
       ]);
 
-      // Second run must stay idempotent with zero duplicate entries
-      await runInit({ cwd: dir, all: true });
+      const cursorRule = fs.readFileSync(path.join(dir, '.cursor/rules/mutaprobe.mdc'), 'utf8');
+      expect(cursorRule).toContain('alwaysApply: true');
+      expect(cursorRule).toContain('verify_diff');
+      const claudeRule = fs.readFileSync(path.join(dir, '.claude/rules/mutaprobe.md'), 'utf8');
+      expect(claudeRule).toContain('verify_diff');
+      const copilotInst = fs.readFileSync(path.join(dir, '.github/instructions/mutaprobe.instructions.md'), 'utf8');
+      expect(copilotInst).toContain('applyTo:');
+      expect(copilotInst).toContain('verify_diff');
+
+      // Re-running with mutate: true upgrades existing hooks cleanly without duplicating entries
+      await runInit({ cwd: dir, all: true, mutate: true });
       const settings = JSON.parse(
         fs.readFileSync(path.join(dir, '.claude/settings.local.json'), 'utf8'),
       );
       expect(settings.hooks.Stop).toHaveLength(1);
+      expect(settings.hooks.Stop[0].hooks[0].command).toContain('--mutate');
 
       const cursorHooks = JSON.parse(
         fs.readFileSync(path.join(dir, '.cursor/hooks.json'), 'utf8'),
@@ -105,6 +118,7 @@ describe('integrations (Stop hook, MCP server, init)', () => {
       expect(cursorHooks.version).toBe(1);
       expect(cursorHooks.hooks.stop).toHaveLength(1);
       expect(cursorHooks.hooks.stop[0].loop_limit).toBe(2);
+      expect(cursorHooks.hooks.stop[0].command).toContain('--mutate');
 
       const codexHooks = JSON.parse(fs.readFileSync(path.join(dir, '.codex/hooks.json'), 'utf8'));
       expect(codexHooks.hooks.Stop).toHaveLength(1);
@@ -127,6 +141,43 @@ describe('integrations (Stop hook, MCP server, init)', () => {
       expect(fs.existsSync(path.join(dir, '.github/workflows/mutaprobe.yml'))).toBe(true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('init --global writes user-wide Cursor, Claude, Codex, Antigravity, and Skill configs into homeDir', async () => {
+    const dir = makeTempGitRepo();
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'mutaprobe-home-'));
+    try {
+      const written = await runInit({ cwd: dir, all: true, global: true, mutate: true, homeDir: fakeHome });
+      expect(written).toEqual([
+        '~/.claude/settings.json',
+        '~/.claude/rules/mutaprobe.md',
+        '~/.claude.json',
+        '~/.cursor/hooks.json',
+        '~/.cursor/rules/mutaprobe.mdc',
+        '~/.cursor/mcp.json',
+        '~/.codex/hooks.json',
+        '~/.codex/config.toml',
+        '~/.agents/hooks.json',
+        '~/.agents/mcp_config.json',
+        '~/.agents/skills/mutaprobe/SKILL.md',
+      ]);
+
+      const cursorHooks = JSON.parse(fs.readFileSync(path.join(fakeHome, '.cursor/hooks.json'), 'utf8'));
+      expect(cursorHooks.hooks.stop[0].command).toBe('mutaprobe check --hook --agent cursor --mutate');
+      const cursorMcp = JSON.parse(fs.readFileSync(path.join(fakeHome, '.cursor/mcp.json'), 'utf8'));
+      expect(cursorMcp.mcpServers.mutaprobe).toEqual({ command: 'mutaprobe', args: ['mcp'] });
+      const claudeSettings = JSON.parse(fs.readFileSync(path.join(fakeHome, '.claude/settings.json'), 'utf8'));
+      expect(claudeSettings.hooks.Stop[0].hooks[0].command).toBe('mutaprobe check --hook --mutate');
+      const claudeRule = fs.readFileSync(path.join(fakeHome, '.claude/rules/mutaprobe.md'), 'utf8');
+      expect(claudeRule).toContain('`mutaprobe check`');
+      expect(claudeRule).not.toContain('npx --no-install');
+      // Must not write repo-only .github/ files into homeDir or cwd
+      expect(fs.existsSync(path.join(fakeHome, '.github'))).toBe(false);
+      expect(fs.existsSync(path.join(dir, '.github'))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(fakeHome, { recursive: true, force: true });
     }
   });
 

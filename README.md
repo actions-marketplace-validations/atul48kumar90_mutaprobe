@@ -5,14 +5,14 @@
 [![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-mutaprobe-blue?logo=github)](https://github.com/marketplace/actions/mutaprobe)
 [![License: MIT](https://img.shields.io/npm/l/mutaprobe)](LICENSE)
 
-**Sub-second diff-scoped Mutant Schemata & AI test-theater detector for Vitest and TypeScript/JavaScript coding agents.**
+**Sub-second diff-scoped Mutant Schemata & AI test-theater detector for Vitest, Node (`node:test`), Bun (`bun test`), Jest, and TypeScript/JavaScript coding agents.**
 
-AI coding agents (Claude Code, Cursor, Codex, OpenCode) love green checkmarks. They routinely ship tests that mock the module under test, omit assertions, only check `toBeDefined()`, or stay green even when you delete an authorization check.
+AI coding agents (Claude Code, Cursor, Codex, Antigravity, Copilot) love green checkmarks. They routinely ship tests that mock the module under test, omit assertions, only check `toBeDefined()`, or stay green even when you delete an authorization check.
 
-`mutaprobe` proves your diff's tests actually catch bugs — **without copying your repo to temp directories, without cold-booting your test runner per mutant, and without LLM API calls**:
+`mutaprobe` proves your diff's tests actually catch bugs — **without copying your repo to temp directories, without modifying files on disk, and without LLM API calls**:
 
-1. **`<100ms` Static AI Test-Theater Audit (`mutaprobe audit`)** — Runner-agnostic TypeScript/JS AST audit (works on Vitest, Jest, Node, Bun). Catches self-mocking, zero-assertion tests, deleted assertions, newly added `.skip`/`.only`, tautologies, and weak-only assertions.
-2. **1-Boot Warm Vitest Mutant Schemata (`mutaprobe check`)** — Instruments changed source lines *once* in memory via an `enforce: 'pre'` Vite plugin + `MagicString`, switches mutants using Vitest's native `provide`/`inject` API, routes each mutant only to the exact tests that touched that line, and bails on the first failure.
+1. **`<100ms` Static AI Test-Theater Audit (`mutaprobe audit`)** — Runner-agnostic TypeScript/JS AST audit (Vitest, Jest, Node, Bun, Mocha, AVA, uvu, Playwright, Supertest). Catches self-mocking (`vi.mock`, `jest.mock`, `mock.module`), zero-assertion tests, deleted/commented assertions, swallowed errors, skips, tautologies, and weak/mock-only assertions.
+2. **Diff-Scoped Mutant Schemata (`mutaprobe check`)** — Auto-detects **Vitest** (1-boot in-process Vite `load()` + `provide`/`inject`), **Node (`node:test`)** (`module.register()` + CJS hook), **Bun (`bun test`)** (`Bun.plugin` `onLoad`), and **Jest** (wrapper config + TS transformer), routing each mutant only to covering tests and bailing on the first failure.
 
 ---
 
@@ -50,6 +50,11 @@ Tested across 20+ open-source repositories spanning Vitest 1–5, React/jsdom, V
 | `unjs/unctx` | TS · Oxc transform | 9/15 killed (60%) | 1.8 s |
 | `unjs/hookable` | TS · Hook engine | 12/15 killed (80%) | 3.0 s |
 | `unjs/consola` | TS · Logger | 0/15 killed (13 uncovered) | 2.3 s |
+| `jshttp/content-type` | TS · Vitest 5.1 | 8/8 killed (100%) | 0.8 s |
+| `fastify/avvio` | JS (CJS) · `node:test` | 8/8 killed (100%) | 2.1 s |
+| `fastify/fast-content-type-parse` | JS · `node:test` | 8/8 killed (100%) | 1.9 s |
+| `elysiajs/elysia-jwt` | TS · `bun test` | 6/8 killed (75%) | 0.3 s |
+| `gvergnaud/ts-pattern` | TS · Jest 30 (`ts-jest`) | 7/8 killed (87%) | 23.6 s |
 | `SuperchupuDev/tinyglobby` | `node:test` (`mutaprobe audit`) | 0 theater findings | 13 ms |
 
 ---
@@ -91,24 +96,36 @@ Surviving / Uncovered Mutants:
 
 ## Integrations
 
-### 1. Universal Auto-Fix Stop Hooks (All 5 Major Coding Agents)
+### 1. Zero-Prompt Auto-Rules & Stop Hooks (All 5 Major Coding Agents)
+
+**Global install (once on your machine — works automatically across every repo without installing per project):**
 ```bash
-npx mutaprobe init --all            # Wires all 5 agents + SKILL.md + MCP + GitHub Action
+npm install -g mutaprobe
+mutaprobe init --global             # Installs into ~/.cursor, ~/.claude, ~/.codex, ~/.agents
+# Add --mutate if you also want Mutant Schemata inside Stop hooks:
+mutaprobe init --global --mutate
+```
+
+**Or per-repository install (commits team rules + CI gate into one repo):**
+```bash
+npx mutaprobe init --all            # Wires all 5 agents + always-on rules + SKILL.md + MCP + GitHub Action
+npx mutaprobe init --all --mutate   # Also enables mutation testing automatically inside Stop hooks
 
 # Or install per agent:
-npx mutaprobe init --claude         # Claude Code CLI (.claude/settings.local.json + .mcp.json)
-npx mutaprobe init --cursor         # Cursor (.cursor/hooks.json + .mcp.json)
+npx mutaprobe init --claude         # Claude Code (.claude/settings.local.json + .claude/rules/mutaprobe.md + .mcp.json)
+npx mutaprobe init --cursor         # Cursor (.cursor/hooks.json + .cursor/rules/mutaprobe.mdc + .mcp.json)
 npx mutaprobe init --codex          # OpenAI Codex CLI (.codex/hooks.json + .codex/config.toml)
 npx mutaprobe init --antigravity    # Google Antigravity (.agents/hooks.json + .agents/mcp_config.json)
-npx mutaprobe init --copilot        # GitHub Copilot CLI (.github/hooks/mutaprobe.json + .mcp.json)
+npx mutaprobe init --copilot        # GitHub Copilot (.github/hooks/mutaprobe.json + .github/instructions/mutaprobe.instructions.md + .mcp.json)
 ```
 - Fast-exits in `<30ms` when no test files were modified (never slows down normal chat turns).
-- Runs `<100ms` static theater audit on changed test files and speaks each harness's native Stop-hook protocol:
+- Installs always-applied rule/instruction files (`.cursor/rules/mutaprobe.mdc`, `.claude/rules/mutaprobe.md`, `.github/instructions/mutaprobe.instructions.md`) so Cursor, Claude Code, and GitHub Copilot proactively call `verify_diff` / `mutaprobe check` without needing to be prompted.
+- Speaks each harness's native Stop-hook protocol:
   - **Cursor**: `{ "followup_message": "..." }` (`loop_limit: 2`)
   - **OpenAI Codex CLI & GitHub Copilot CLI**: `{ "decision": "block", "reason": "..." }`
   - **Claude Code CLI & Google Antigravity**: `exit 2` + compact stderr repair block
 - Never hijacks user-aborted turns, and includes a `.git/mutaprobe-hook-state.json` anti-loop guard (max 2 blocks per unchanged tree).
-- Add `--mutate` to any hook command if you also want warm Vitest mutation testing to run automatically on every agent stop.
+- Pass `--mutate` to `init` if you also want Mutant Schemata to run automatically on every agent stop.
 
 ### 2. MCP Server (Claude Code, Cursor, Codex, OpenCode)
 ```bash
@@ -116,7 +133,7 @@ npx mutaprobe init --mcp
 ```
 Exposes **only 2 lean tools** (minimal context token footprint):
 - `audit_tests` — `<100ms` static AST theater check
-- `verify_diff` — warm Vitest Mutant Schemata + inline deterministic repair hints
+- `verify_diff` — diff-scoped Mutant Schemata (auto-detects Vitest, Node, Bun, Jest) + inline deterministic repair hints
 
 ### 3. Cross-Harness Agent Skill
 ```bash
@@ -130,8 +147,9 @@ npx mutaprobe init --gha
 ```
 Or reference the action directly in `.github/workflows/mutaprobe.yml` (with `pull-requests: write` permission for sticky PR comments):
 ```yaml
-- uses: atul48kumar90/mutaprobe@v0.1.0
+- uses: atul48kumar90/mutaprobe@v0.2.0
   with:
+    runner: 'auto'
     strict: 'false'
     comment: 'true'
 ```
@@ -162,11 +180,13 @@ Auto-prunes types, imports, comments, `console.*`/`logger.*`, `new Error(...)` m
 ## CLI Reference
 
 ```text
-mutaprobe [check] [--base <ref>] [--staged] [--files <path>] [--max-mutants <n>] [--strict] [--format text|json|markdown|hook] [--ci]
-mutaprobe audit   [--base <ref>] [--staged] [--files <path>] [--strict] [--format text|json]
-mutaprobe init    [--claude] [--cursor] [--codex] [--antigravity] [--copilot] [--skill] [--mcp] [--gha] [--all]
+mutaprobe [check] [--base <ref>] [--staged] [--files <path>] [--ignore <glob>] [--runner auto|vitest|node|bun|jest] [--max-mutants <n>] [--strict] [--format text|json|markdown|hook] [--ci]
+mutaprobe audit   [--base <ref>] [--staged] [--files <path>] [--ignore <glob>] [--strict] [--format text|json]
+mutaprobe init    [--claude] [--cursor] [--codex] [--antigravity] [--copilot] [--skill] [--mcp] [--gha] [--mutate] [-g|--global] [--all]
 mutaprobe mcp
 ```
+
+Add `.mutaprobeignore` at repo root (standard glob syntax, `#` comments) to exclude CLI entrypoints or generated files from mutation checks.
 
 Exit codes: `0` pass / no executable changes · `1` critical findings · `2` Claude Stop hook block · `3` baseline tests failed · `4` config/git error.
 

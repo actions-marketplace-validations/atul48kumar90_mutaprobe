@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { formatReport, runAudit, runCheck } from './index.js';
 
 export interface JsonRpcRequest {
@@ -14,17 +17,30 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string };
 }
 
+function readPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    return pkg.version ?? '0.1.0';
+  } catch {
+    return '0.1.0';
+  }
+}
+
+const SERVER_VERSION = readPackageVersion();
+
 const TOOLS = [
   {
     name: 'audit_tests',
     description:
-      'Run <100ms static AST audit on changed TS/JS tests to catch self-mocking, zero-assertion tests, deleted assertions, skips, tautologies, and weak-only assertions.',
+      'Run <100ms static AST audit on changed TS/JS tests to catch self-mocking, zero-assertion tests, deleted/commented assertions, swallowed errors, skips, tautologies, and weak/mock-only assertions.',
     inputSchema: {
       type: 'object',
       properties: {
         base: { type: 'string', description: 'Optional git base ref (e.g. origin/main) for range diff.' },
         staged: { type: 'boolean', description: 'Audit staged changes only.' },
-        strict: { type: 'boolean', description: 'Also fail on HIGH-tier weak assertions.' },
+        ignore: { type: 'array', items: { type: 'string' }, description: 'Optional glob patterns to ignore.' },
+        strict: { type: 'boolean', description: 'Also fail on HIGH-tier weak/mock-only assertions.' },
       },
       additionalProperties: false,
     },
@@ -32,12 +48,14 @@ const TOOLS = [
   {
     name: 'verify_diff',
     description:
-      'Run warm in-process Vitest Mutant Schemata + static test-theater audit on git diff lines to prove tests actually catch logic regressions.',
+      'Run diff-scoped Mutant Schemata (auto-detects Vitest, Node node:test, Bun test, or Jest) + static test-theater audit to prove tests catch logic regressions.',
     inputSchema: {
       type: 'object',
       properties: {
         base: { type: 'string', description: 'Optional git base ref (e.g. origin/main) for range diff.' },
         staged: { type: 'boolean', description: 'Verify staged changes only.' },
+        runner: { type: 'string', enum: ['auto', 'vitest', 'node', 'bun', 'jest'], description: 'Test runner override.' },
+        ignore: { type: 'array', items: { type: 'string' }, description: 'Optional glob patterns to ignore.' },
         maxMutants: { type: 'number', description: 'Cap mutants tested (default 30, 0 for unlimited).' },
         strict: { type: 'boolean', description: 'Fail on HIGH-tier boundary/logic survivors too.' },
       },
@@ -59,7 +77,7 @@ export async function handleMcpRequest(
       result: {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'mutaprobe', version: '0.1.0' },
+        serverInfo: { name: 'mutaprobe', version: SERVER_VERSION },
       },
     };
   }
@@ -74,9 +92,12 @@ export async function handleMcpRequest(
     const mode = args.base ? 'range' : args.staged ? 'staged' : 'working';
     const baseRef = typeof args.base === 'string' ? args.base : undefined;
     const strict = Boolean(args.strict);
+    const ignore = Array.isArray(args.ignore)
+      ? args.ignore.filter((v): v is string => typeof v === 'string' && v.length <= 256).slice(0, 50)
+      : undefined;
 
     if (name === 'audit_tests') {
-      const report = await runAudit({ cwd, mode, baseRef, strict });
+      const report = await runAudit({ cwd, mode, baseRef, ignore, strict });
       return {
         jsonrpc: '2.0',
         id: req.id,
@@ -89,8 +110,21 @@ export async function handleMcpRequest(
     }
 
     if (name === 'verify_diff') {
-      const maxMutants = typeof args.maxMutants === 'number' ? args.maxMutants : 30;
-      const report = await runCheck({ cwd, mode, baseRef, maxMutants, strict });
+      const maxMutants =
+        typeof args.maxMutants === 'number' &&
+        Number.isInteger(args.maxMutants) &&
+        args.maxMutants >= 0 &&
+        args.maxMutants <= 10_000
+          ? args.maxMutants
+          : 30;
+      const rawRunner = typeof args.runner === 'string' ? args.runner : 'auto';
+      const runner = (['auto', 'vitest', 'node', 'bun', 'jest'].includes(rawRunner) ? rawRunner : 'auto') as
+        | 'auto'
+        | 'vitest'
+        | 'node'
+        | 'bun'
+        | 'jest';
+      const report = await runCheck({ cwd, mode, baseRef, ignore, runner, maxMutants, strict });
       return {
         jsonrpc: '2.0',
         id: req.id,
@@ -113,29 +147,41 @@ const MAX_MCP_BYTES = 10 * 1024 * 1024;
 export function startMcpServer(cwd: string): void {
   let buffer = Buffer.alloc(0);
   let useContentLength = false;
+  let queue: Promise<void> = Promise.resolve();
 
   function writeMessage(msg: JsonRpcResponse): void {
     const json = JSON.stringify(msg);
     if (useContentLength) {
-      const bytes = Buffer.byteLength(json, 'utf8');
-      process.stdout.write(`Content-Length: ${bytes}\r\n\r\n${json}`);
+      process.stdout.write(`Content-Length: ${Buffer.byteLength(json, 'utf8')}\r\n\r\n${json}`);
     } else {
       process.stdout.write(`${json}\n`);
     }
   }
 
-  async function processPayload(raw: string): Promise<void> {
-    const trimmed = raw.trim();
-    if (!trimmed) return;
-    let req: JsonRpcRequest;
-    try {
-      req = JSON.parse(trimmed) as JsonRpcRequest;
-    } catch {
-      writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-      return;
-    }
-    const resp = await handleMcpRequest(req, cwd);
-    if (resp) writeMessage(resp);
+  function enqueuePayload(raw: string): void {
+    queue = queue.then(async () => {
+      const trimmed = raw.trim();
+      if (!trimmed) return;
+      let req: JsonRpcRequest;
+      try {
+        req = JSON.parse(trimmed) as JsonRpcRequest;
+      } catch {
+        writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+        return;
+      }
+      try {
+        const resp = await handleMcpRequest(req, cwd);
+        if (resp) writeMessage(resp);
+      } catch (err) {
+        if (req.id !== undefined) {
+          writeMessage({
+            jsonrpc: '2.0',
+            id: req.id,
+            error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+          });
+        }
+      }
+    });
   }
 
   process.stdin.on('data', (chunk: Buffer) => {
@@ -146,8 +192,8 @@ export function startMcpServer(cwd: string): void {
     }
     buffer = Buffer.concat([buffer, chunk]);
     while (buffer.length > 0) {
-      const text = buffer.toString('utf8');
-      if (/^content-length:/i.test(text)) {
+      const prefix = buffer.subarray(0, 32).toString('ascii');
+      if (/^content-length:/i.test(prefix)) {
         useContentLength = true;
         const headerEnd = buffer.indexOf('\r\n\r\n');
         if (headerEnd === -1) return;
@@ -167,13 +213,13 @@ export function startMcpServer(cwd: string): void {
         if (buffer.length < totalEnd) return;
         const body = buffer.subarray(headerEnd + 4, totalEnd).toString('utf8');
         buffer = buffer.subarray(totalEnd);
-        void processPayload(body);
+        enqueuePayload(body);
       } else {
         const nl = buffer.indexOf('\n');
         if (nl === -1) return;
         const line = buffer.subarray(0, nl).toString('utf8');
         buffer = buffer.subarray(nl + 1);
-        void processPayload(line);
+        enqueuePayload(line);
       }
     }
   });

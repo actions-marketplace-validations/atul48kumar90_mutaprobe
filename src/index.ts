@@ -2,16 +2,33 @@ import { auditTestFiles } from './audit.js';
 import { sliceGitDiff } from './diff.js';
 import { buildSchemataPlan, planMutants } from './mutants.js';
 import {
+  autoSelectAdapter,
+  BunTestAdapter,
+  JestAdapter,
+  NodeTestAdapter,
+} from './runners.js';
+import {
   computeTruthScore,
   EXIT_CODES,
   type CheckOptions,
   type CheckReport,
+  type CheckVerdict,
+  type DiffMode,
+  type ExitCode,
   type MutantOutcome,
+  type TheaterFinding,
 } from './types.js';
 import { VitestAdapter, type RunnerAdapter } from './vitest.js';
 
 export * from './types.js';
-export { sliceGitDiff, parseUnifiedDiff, isTestFile, isSupportedCodeFile } from './diff.js';
+export {
+  sliceGitDiff,
+  parseUnifiedDiff,
+  isTestFile,
+  isSupportedCodeFile,
+  loadIgnorePatterns,
+  isIgnoredPath,
+} from './diff.js';
 export { auditTestFile, auditTestFiles } from './audit.js';
 export {
   planMutantsForFile,
@@ -21,43 +38,90 @@ export {
   buildSchemataPlan,
 } from './mutants.js';
 export { VitestAdapter, detectVitest, type RunnerAdapter, type RunnerOptions } from './vitest.js';
+export {
+  NodeTestAdapter,
+  BunTestAdapter,
+  JestAdapter,
+  detectNodeTest,
+  detectBunTest,
+  detectJest,
+  detectRunner,
+  autoSelectAdapter,
+  discoverTestFiles,
+} from './runners.js';
 
 export type ReportFormat = 'text' | 'json' | 'markdown' | 'hook';
 
-function emptySummary() {
+function emptySummary(): CheckReport['summary'] {
+  return { killed: 0, timeout: 0, survived: 0, noCoverage: 0, inconclusive: 0, criticalBlocking: 0 };
+}
+
+function makeReport(
+  startMs: number,
+  fields: {
+    verdict: CheckVerdict;
+    exitCode: ExitCode;
+    truthScore: number;
+    mode: DiffMode;
+    baseRef?: string;
+    filesScanned: number;
+    mutantsGenerated?: number;
+    mutantsTested?: number;
+    theaterFindings?: TheaterFinding[];
+    outcomes?: MutantOutcome[];
+    summary?: CheckReport['summary'];
+    errorMessage?: string;
+  },
+): CheckReport {
   return {
-    killed: 0,
-    timeout: 0,
-    survived: 0,
-    noCoverage: 0,
-    inconclusive: 0,
-    criticalBlocking: 0,
+    verdict: fields.verdict,
+    exitCode: fields.exitCode,
+    truthScore: fields.truthScore,
+    mode: fields.mode,
+    baseRef: fields.baseRef,
+    filesScanned: fields.filesScanned,
+    mutantsGenerated: fields.mutantsGenerated ?? 0,
+    mutantsTested: fields.mutantsTested ?? 0,
+    elapsedMs: Math.round(performance.now() - startMs),
+    theaterFindings: fields.theaterFindings ?? [],
+    outcomes: fields.outcomes ?? [],
+    summary: fields.summary ?? emptySummary(),
+    ...(fields.errorMessage ? { errorMessage: fields.errorMessage } : {}),
   };
 }
 
 function finalizeVerdict(input: {
-  theaterFindings: CheckReport['theaterFindings'];
+  theaterFindings: TheaterFinding[];
   outcomes: MutantOutcome[];
   strict: boolean;
   hookMode: boolean;
 }) {
   const summary = emptySummary();
+  let criticalMutantGaps = 0;
+  let highMutantGaps = 0;
+
   for (const o of input.outcomes) {
     if (o.status === 'KILLED') summary.killed += 1;
     else if (o.status === 'KILLED_TIMEOUT') summary.timeout += 1;
-    else if (o.status === 'SURVIVED') summary.survived += 1;
-    else if (o.status === 'NO_COVERAGE') summary.noCoverage += 1;
-    else summary.inconclusive += 1;
+    else if (o.status === 'SURVIVED') {
+      summary.survived += 1;
+      if (o.mutant.tier === 'CRITICAL') criticalMutantGaps += 1;
+      else highMutantGaps += 1;
+    } else if (o.status === 'NO_COVERAGE') {
+      summary.noCoverage += 1;
+      if (o.mutant.tier === 'CRITICAL') criticalMutantGaps += 1;
+      else highMutantGaps += 1;
+    } else {
+      summary.inconclusive += 1;
+    }
   }
 
-  const criticalTheater = input.theaterFindings.filter((f) => f.tier === 'CRITICAL').length;
-  const highTheater = input.theaterFindings.filter((f) => f.tier === 'HIGH').length;
-  const criticalMutantGaps = input.outcomes.filter(
-    (o) => (o.status === 'SURVIVED' || o.status === 'NO_COVERAGE') && o.mutant.tier === 'CRITICAL',
-  ).length;
-  const highMutantGaps = input.outcomes.filter(
-    (o) => (o.status === 'SURVIVED' || o.status === 'NO_COVERAGE') && o.mutant.tier === 'HIGH',
-  ).length;
+  let criticalTheater = 0;
+  let highTheater = 0;
+  for (const f of input.theaterFindings) {
+    if (f.tier === 'CRITICAL') criticalTheater += 1;
+    else highTheater += 1;
+  }
 
   summary.criticalBlocking =
     criticalTheater + criticalMutantGaps + (input.strict ? highTheater + highMutantGaps : 0);
@@ -71,8 +135,8 @@ function finalizeVerdict(input: {
 
   const failed = summary.criticalBlocking > 0;
   return {
-    verdict: (failed ? 'FAIL' : 'PASS') as CheckReport['verdict'],
-    exitCode: failed ? (input.hookMode ? EXIT_CODES.HOOK_BLOCK : EXIT_CODES.FAIL) : EXIT_CODES.PASS,
+    verdict: (failed ? 'FAIL' : 'PASS') as CheckVerdict,
+    exitCode: (failed ? (input.hookMode ? EXIT_CODES.HOOK_BLOCK : EXIT_CODES.FAIL) : EXIT_CODES.PASS) as ExitCode,
     truthScore,
     summary,
   };
@@ -82,9 +146,28 @@ export async function runAudit(options: CheckOptions): Promise<CheckReport> {
   return runCheck({ ...options, auditOnly: true });
 }
 
+async function selectAdapterForOptions(
+  options: CheckOptions,
+  adapterFactory?: () => RunnerAdapter,
+): Promise<RunnerAdapter> {
+  if (adapterFactory) return adapterFactory();
+  switch (options.runner) {
+    case 'vitest':
+      return new VitestAdapter();
+    case 'node':
+      return new NodeTestAdapter();
+    case 'bun':
+      return new BunTestAdapter();
+    case 'jest':
+      return new JestAdapter();
+    default:
+      return autoSelectAdapter(options.cwd);
+  }
+}
+
 export async function runCheck(
   options: CheckOptions,
-  adapterFactory: () => RunnerAdapter = () => new VitestAdapter(),
+  adapterFactory?: () => RunnerAdapter,
 ): Promise<CheckReport> {
   const startMs = performance.now();
   const mode = options.files && options.files.length > 0 ? 'files' : options.mode ?? 'working';
@@ -92,55 +175,46 @@ export async function runCheck(
   const hookMode = options.hookMode ?? false;
   const maxMutants = options.maxMutants ?? 30;
 
-  let slice;
-  try {
-    slice = await sliceGitDiff({
-      cwd: options.cwd,
-      mode,
-      baseRef: options.baseRef,
-      files: options.files,
-    });
-  } catch (err) {
-    return {
-      verdict: 'CONFIG_ERROR',
-      exitCode: EXIT_CODES.CONFIG_ERROR,
-      truthScore: 0,
-      mode,
-      baseRef: options.baseRef,
-      filesScanned: 0,
-      mutantsGenerated: 0,
-      mutantsTested: 0,
-      elapsedMs: Math.round(performance.now() - startMs),
-      theaterFindings: [],
-      outcomes: [],
-      summary: emptySummary(),
-      errorMessage: `Failed to read git diff: ${err instanceof Error ? err.message : String(err)}`,
-    };
+  let slice = options.preSliced;
+  if (!slice) {
+    try {
+      slice = await sliceGitDiff({
+        cwd: options.cwd,
+        mode,
+        baseRef: options.baseRef,
+        files: options.files,
+        ignore: options.ignore,
+      });
+    } catch (err) {
+      return makeReport(startMs, {
+        verdict: 'CONFIG_ERROR',
+        exitCode: EXIT_CODES.CONFIG_ERROR,
+        truthScore: 0,
+        mode,
+        baseRef: options.baseRef,
+        filesScanned: 0,
+        errorMessage: `Failed to read git diff: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
   }
 
   const filesScanned = slice.sourceFiles.length + slice.testFiles.length;
   if (filesScanned === 0) {
-    return {
+    return makeReport(startMs, {
       verdict: 'NO_EXECUTABLE_CHANGES',
       exitCode: EXIT_CODES.PASS,
       truthScore: 100,
       mode: slice.mode,
       baseRef: slice.baseRef,
       filesScanned: 0,
-      mutantsGenerated: 0,
-      mutantsTested: 0,
-      elapsedMs: Math.round(performance.now() - startMs),
-      theaterFindings: [],
-      outcomes: [],
-      summary: emptySummary(),
-    };
+    });
   }
 
   const theaterFindings = await auditTestFiles(slice.testFiles);
 
   if (options.auditOnly || slice.sourceFiles.length === 0) {
     const fin = finalizeVerdict({ theaterFindings, outcomes: [], strict, hookMode });
-    return {
+    return makeReport(startMs, {
       verdict:
         !options.auditOnly && slice.sourceFiles.length === 0 && fin.verdict === 'PASS'
           ? 'NO_EXECUTABLE_CHANGES'
@@ -150,44 +224,37 @@ export async function runCheck(
       mode: slice.mode,
       baseRef: slice.baseRef,
       filesScanned,
-      mutantsGenerated: 0,
-      mutantsTested: 0,
-      elapsedMs: Math.round(performance.now() - startMs),
       theaterFindings,
-      outcomes: [],
       summary: fin.summary,
-    };
+    });
   }
 
-  const mutants = await planMutants(slice.sourceFiles, { maxMutants });
+  const fileCache = new Map<string, string>();
+  const mutants = await planMutants(slice.sourceFiles, { maxMutants, fileCache });
   if (mutants.length === 0) {
     const fin = finalizeVerdict({ theaterFindings, outcomes: [], strict, hookMode });
-    return {
+    return makeReport(startMs, {
       verdict: fin.verdict === 'PASS' ? 'NO_EXECUTABLE_CHANGES' : fin.verdict,
       exitCode: fin.exitCode,
       truthScore: fin.truthScore,
       mode: slice.mode,
       baseRef: slice.baseRef,
       filesScanned,
-      mutantsGenerated: 0,
-      mutantsTested: 0,
-      elapsedMs: Math.round(performance.now() - startMs),
       theaterFindings,
-      outcomes: [],
       summary: fin.summary,
-    };
+    });
   }
 
-  const plan = await buildSchemataPlan(mutants);
-  const adapter = adapterFactory();
-  const outcomes: MutantOutcome[] = [];
+  const plan = await buildSchemataPlan(mutants, fileCache);
+  const adapter = await selectAdapterForOptions(options, adapterFactory);
+  const outcomes = new Array<MutantOutcome>(mutants.length);
 
   try {
     let baseline;
     try {
       baseline = await adapter.runBaseline(plan, { cwd: options.cwd });
     } catch (err) {
-      return {
+      return makeReport(startMs, {
         verdict: 'CONFIG_ERROR',
         exitCode: EXIT_CODES.CONFIG_ERROR,
         truthScore: 0,
@@ -195,16 +262,12 @@ export async function runCheck(
         baseRef: slice.baseRef,
         filesScanned,
         mutantsGenerated: mutants.length,
-        mutantsTested: 0,
-        elapsedMs: Math.round(performance.now() - startMs),
         theaterFindings,
-        outcomes: [],
-        summary: emptySummary(),
-        errorMessage: `Vitest runner failed to start (${err instanceof Error ? err.message : String(err)}). Use "mutaprobe audit" for non-Vitest repos.`,
-      };
+        errorMessage: `${adapter.name} runner failed to start (${err instanceof Error ? err.message : String(err)}). Use "mutaprobe audit" for static-only checks.`,
+      });
     }
     if (!baseline.ok) {
-      return {
+      return makeReport(startMs, {
         verdict: 'BASELINE_FAILED',
         exitCode: EXIT_CODES.BASELINE_FAILED,
         truthScore: 0,
@@ -212,29 +275,46 @@ export async function runCheck(
         baseRef: slice.baseRef,
         filesScanned,
         mutantsGenerated: mutants.length,
-        mutantsTested: 0,
-        elapsedMs: Math.round(performance.now() - startMs),
         theaterFindings,
-        outcomes: [],
-        summary: emptySummary(),
         errorMessage: baseline.errorMessage ?? 'Baseline tests failed before mutation.',
-      };
+      });
     }
 
-    for (const mutant of mutants) {
-      const coveringTests = baseline.hitMap.get(mutant.id) ?? [];
-      if (coveringTests.length === 0) {
-        outcomes.push({ mutant, status: 'NO_COVERAGE', coveringTests: [], durationMs: 0 });
-        continue;
+    const coveredIndices: number[] = [];
+    for (let i = 0; i < mutants.length; i++) {
+      const covering = baseline.hitMap.get(mutants[i].id) ?? [];
+      if (covering.length === 0) {
+        outcomes[i] = { mutant: mutants[i], status: 'NO_COVERAGE', coveringTests: [], durationMs: 0 };
+      } else {
+        coveredIndices.push(i);
       }
-      outcomes.push(await adapter.runMutant(mutant, coveringTests, { cwd: options.cwd }));
+    }
+
+    const concurrency = Math.max(1, adapter.concurrency ?? 1);
+    if (concurrency === 1) {
+      for (const idx of coveredIndices) {
+        const m = mutants[idx];
+        outcomes[idx] = await adapter.runMutant(m, baseline.hitMap.get(m.id)!, { cwd: options.cwd });
+      }
+    } else {
+      let cursor = 0;
+      const workerCount = Math.min(concurrency, coveredIndices.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < coveredIndices.length) {
+            const idx = coveredIndices[cursor++];
+            const m = mutants[idx];
+            outcomes[idx] = await adapter.runMutant(m, baseline.hitMap.get(m.id)!, { cwd: options.cwd });
+          }
+        }),
+      );
     }
   } finally {
     await adapter.dispose();
   }
 
   const fin = finalizeVerdict({ theaterFindings, outcomes, strict, hookMode });
-  return {
+  return makeReport(startMs, {
     verdict: fin.verdict,
     exitCode: fin.exitCode,
     truthScore: fin.truthScore,
@@ -243,21 +323,19 @@ export async function runCheck(
     filesScanned,
     mutantsGenerated: mutants.length,
     mutantsTested: outcomes.filter((o) => o.status !== 'NO_COVERAGE').length,
-    elapsedMs: Math.round(performance.now() - startMs),
     theaterFindings,
     outcomes,
     summary: fin.summary,
-  };
-}
-
-function escapeMd(text: string): string {
-  const flat = text.replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim();
-  return flat.length > 100 ? `${flat.slice(0, 99)}…` : flat;
+  });
 }
 
 function compactText(text: string, maxLen = 100): string {
   const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length > maxLen ? `${flat.slice(0, maxLen - 1)}…` : flat;
+}
+
+function escapeMd(text: string): string {
+  return compactText(text.replace(/\|/g, '\\|'), 100);
 }
 
 export function formatReport(report: CheckReport, format: ReportFormat): string {

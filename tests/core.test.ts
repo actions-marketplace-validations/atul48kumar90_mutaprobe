@@ -49,6 +49,8 @@ describe('diff-slicer', () => {
     expect(isTestFile('src/auth.test.ts')).toBe(true);
     expect(isTestFile('src/__tests__/cart.tsx')).toBe(true);
     expect(isTestFile('src/pricing.spec.js')).toBe(true);
+    expect(isTestFile('tests/checkout.e2e.ts')).toBe(true);
+    expect(isTestFile('tests/api.integration.ts')).toBe(true);
     expect(isTestFile('src/auth.ts')).toBe(false);
 
     expect(isSupportedCodeFile('src/auth.ts')).toBe(true);
@@ -368,5 +370,78 @@ describe('theater-auditor', () => {
     expect(
       auditTestFile({ relPath: 'tests/m.test.ts', content: mixed, addedLines: allLines(mixed), removedLines: [] }),
     ).toEqual([]);
+  });
+
+  it('does not mistake verify*/check* functions imported from production modules for custom assertion helpers', () => {
+    const code = [
+      `import { verifyWebhookToken } from '../src/auth.js';`,
+      `it('calls verifyWebhookToken with only weak assertion', () => {`,
+      `  const res = verifyWebhookToken('a', 'a');`,
+      `  expect(res).toBeDefined();`,
+      `});`,
+    ].join('\n');
+    const findings = auditTestFile({
+      relPath: 'tests/auth.test.ts',
+      content: code,
+      addedLines: allLines(code),
+      removedLines: [],
+    });
+    expect(findings.some((f) => f.ruleId === 'WEAK_ASSERTION_ONLY')).toBe(true);
+  });
+
+  it('recognizes Supertest fluent .expect(200) and Playwright web-first assertions without false positives', () => {
+    const code = [
+      `it('supertest status and playwright locator', async () => {`,
+      `  await request(app).get('/health').expect(200);`,
+      `  await expect(page).toHaveURL('/dashboard');`,
+      `  await expect(page.getByText('Welcome')).toBeVisible();`,
+      `});`,
+    ].join('\n');
+    expect(
+      auditTestFile({
+        relPath: 'tests/api.e2e.ts',
+        content: code,
+        addedLines: allLines(code),
+        removedLines: [],
+      }),
+    ).toEqual([]);
+  });
+
+  it('filters files matching .mutaprobeignore (including leading-slash rules) and --ignore patterns in sliceGitDiff', async () => {
+    const dir = makeTempRepo();
+    try {
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+      fs.writeFileSync(path.join(dir, '.mutaprobeignore'), '# ignore CLI entry\n/src/cli.ts\nscripts/**\n');
+      fs.writeFileSync(path.join(dir, 'src/cli.ts'), 'export const cli = () => true;\n');
+      fs.writeFileSync(path.join(dir, 'scripts/gen.ts'), 'export const gen = () => true;\n');
+      fs.writeFileSync(path.join(dir, 'src/core.ts'), 'export const core = (x: number) => x > 0;\n');
+      fs.writeFileSync(path.join(dir, 'src/extra.ts'), 'export const extra = (x: number) => x > 0;\n');
+
+      const sliced = await sliceGitDiff({
+        cwd: dir,
+        mode: 'working',
+        ignore: ['src/extra.ts'],
+      });
+      expect(sliced.sourceFiles.map((f) => f.relPath)).toEqual(['src/core.ts']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('catches Bun mock.module and .e2e.ts self-mocking in SELF_MOCKING_TARGET', () => {
+    const code = [
+      `import { mock, it, expect } from 'bun:test';`,
+      `import { login } from '../src/auth.ts';`,
+      `mock.module('../src/auth.ts', () => ({ login: () => true }));`,
+      `it('logs in', () => { expect(login()).toBe(true); });`,
+    ].join('\n');
+    const findings = auditTestFile({
+      relPath: 'tests/auth.e2e.ts',
+      content: code,
+      addedLines: allLines(code),
+      removedLines: [],
+    });
+    expect(findings.some((f) => f.ruleId === 'SELF_MOCKING_TARGET' && f.tier === 'CRITICAL')).toBe(true);
   });
 });

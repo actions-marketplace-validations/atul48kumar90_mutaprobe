@@ -1,7 +1,7 @@
 {
   "name": "mutaprobe",
-  "version": "0.1.0",
-  "description": "Sub-second diff-scoped Mutant Schemata & AI test-theater detector for Vitest and TS/JS coding agents",
+  "version": "0.2.0",
+  "description": "Sub-second diff-scoped Mutant Schemata & AI test-theater detector for Vitest, Node, Bun, Jest, and TS/JS coding agents",
   "keywords": [
     "mutation-testing",
     "vitest",
@@ -41,7 +41,8 @@
     }
   },
   "files": [
-    "dist",
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
     "skills",
     "action.yml",
     "README.md",
