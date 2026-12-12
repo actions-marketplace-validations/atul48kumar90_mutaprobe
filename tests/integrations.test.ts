@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runClaudeStopHook, runInit } from '../src/cli.js';
+import { runClaudeStopHook, runCursorStopHook, runInit } from '../src/cli.js';
 import { handleMcpRequest } from '../src/mcp.js';
 import { EXIT_CODES } from '../src/types.js';
 
@@ -75,12 +75,13 @@ describe('integrations (Stop hook, MCP server, init)', () => {
     }
   });
 
-  it('init installs hook, skill, MCP, and GHA idempotently without duplicates', async () => {
+  it('init installs Claude hook, Cursor hook, skill, MCP, and GHA idempotently without duplicates', async () => {
     const dir = makeTempGitRepo();
     try {
       const written1 = await runInit({ cwd: dir, all: true });
       expect(written1).toEqual([
         '.claude/settings.local.json',
+        '.cursor/hooks.json',
         '.agents/skills/mutaprobe/SKILL.md',
         '.mcp.json',
         '.github/workflows/mutaprobe.yml',
@@ -92,10 +93,51 @@ describe('integrations (Stop hook, MCP server, init)', () => {
       );
       expect(settings.hooks.Stop).toHaveLength(1);
 
+      const cursorHooks = JSON.parse(
+        fs.readFileSync(path.join(dir, '.cursor/hooks.json'), 'utf8'),
+      );
+      expect(cursorHooks.version).toBe(1);
+      expect(cursorHooks.hooks.stop).toHaveLength(1);
+      expect(cursorHooks.hooks.stop[0].loop_limit).toBe(2);
+
       const mcp = JSON.parse(fs.readFileSync(path.join(dir, '.mcp.json'), 'utf8'));
       expect(mcp.mcpServers.mutaprobe.args).toEqual(['-y', 'mutaprobe', 'mcp']);
       expect(fs.existsSync(path.join(dir, '.agents/skills/mutaprobe/SKILL.md'))).toBe(true);
       expect(fs.existsSync(path.join(dir, '.github/workflows/mutaprobe.yml'))).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Cursor stop hook returns followup_message on critical theater, skips aborted turns, and returns {} when clean', async () => {
+    const dir = makeTempGitRepo();
+    try {
+      fs.writeFileSync(path.join(dir, 'bad.test.ts'), `it('empty', () => { const a = 1; });\n`);
+
+      // Aborted turn must NOT trigger a follow-up loop
+      const aborted = await runCursorStopHook({
+        cwd: dir,
+        stdinJson: JSON.stringify({ status: 'aborted' }),
+      });
+      expect(aborted.exitCode).toBe(EXIT_CODES.PASS);
+      expect(JSON.parse(aborted.stdout)).toEqual({});
+
+      // Completed turn with broken test emits followup_message so Cursor automatically fixes it
+      const failed = await runCursorStopHook({
+        cwd: dir,
+        stdinJson: JSON.stringify({ status: 'completed' }),
+      });
+      expect(failed.exitCode).toBe(EXIT_CODES.PASS);
+      expect(JSON.parse(failed.stdout).followup_message).toContain('ZERO_ASSERTION_TEST');
+
+      // Once Cursor fixes the test, stop hook returns {} and lets feature finish cleanly
+      fs.writeFileSync(path.join(dir, 'bad.test.ts'), `it('real', () => { expect(1 + 1).toBe(2); });\n`);
+      const passed = await runCursorStopHook({
+        cwd: dir,
+        stdinJson: JSON.stringify({ status: 'completed' }),
+      });
+      expect(passed.exitCode).toBe(EXIT_CODES.PASS);
+      expect(JSON.parse(passed.stdout)).toEqual({});
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

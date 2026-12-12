@@ -10,6 +10,7 @@ import { EXIT_CODES, formatReport, runAudit, runCheck, type ReportFormat } from 
 import { startMcpServer } from './mcp.js';
 
 const HOOK_COMMAND = 'npx --no-install mutaprobe check --hook';
+const CURSOR_HOOK_COMMAND = 'npx --no-install mutaprobe check --cursor-hook';
 
 const GHA_WORKFLOW = `name: mutaprobe
 
@@ -73,6 +74,7 @@ jobs:
 export interface InitOptions {
   cwd: string;
   claudeHook?: boolean;
+  cursorHook?: boolean;
   skill?: boolean;
   mcp?: boolean;
   gha?: boolean;
@@ -117,6 +119,31 @@ export async function runInit(options: InitOptions): Promise<string[]> {
       fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
     }
     written.push('.claude/settings.local.json');
+  }
+
+  if (all || options.cursorHook) {
+    const cursorHooksPath = path.join(cwd, '.cursor', 'hooks.json');
+    fs.mkdirSync(path.dirname(cursorHooksPath), { recursive: true });
+    let cfg: Record<string, any> = { version: 1, hooks: {} };
+    if (fs.existsSync(cursorHooksPath)) {
+      try {
+        cfg = JSON.parse(fs.readFileSync(cursorHooksPath, 'utf8')) as Record<string, any>;
+      } catch {
+        cfg = { version: 1, hooks: {} };
+      }
+    }
+    cfg.version = cfg.version ?? 1;
+    cfg.hooks = cfg.hooks ?? {};
+    const stopHooks: any[] = Array.isArray(cfg.hooks.stop) ? cfg.hooks.stop : [];
+    const exists = stopHooks.some(
+      (e) => typeof e?.command === 'string' && e.command.includes('mutaprobe'),
+    );
+    if (!exists) {
+      stopHooks.push({ command: CURSOR_HOOK_COMMAND, loop_limit: 2 });
+      cfg.hooks.stop = stopHooks;
+      fs.writeFileSync(cursorHooksPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    }
+    written.push('.cursor/hooks.json');
   }
 
   if (all || options.skill) {
@@ -224,6 +251,39 @@ export async function runClaudeStopHook(options: {
   return { exitCode: EXIT_CODES.HOOK_BLOCK, output: formatReport(report, 'hook') };
 }
 
+export async function runCursorStopHook(options: {
+  cwd: string;
+  stdinJson?: string;
+  mutate?: boolean;
+  strict?: boolean;
+}): Promise<{ exitCode: number; stdout: string }> {
+  // Never hijack aborted/errored turns; only follow up on normal agent completion
+  if (options.stdinJson) {
+    try {
+      const payload = JSON.parse(options.stdinJson) as { status?: string };
+      if (payload.status && payload.status !== 'completed') {
+        return { exitCode: EXIT_CODES.PASS, stdout: '{}' };
+      }
+    } catch {
+      // ignore non-JSON stdin
+    }
+  }
+
+  const res = await runClaudeStopHook({
+    cwd: options.cwd,
+    mutate: options.mutate,
+    strict: options.strict,
+  });
+
+  if (res.exitCode === EXIT_CODES.HOOK_BLOCK && res.output) {
+    return {
+      exitCode: EXIT_CODES.PASS,
+      stdout: JSON.stringify({ followup_message: res.output }),
+    };
+  }
+  return { exitCode: EXIT_CODES.PASS, stdout: '{}' };
+}
+
 const HELP = `mutaprobe — sub-second Mutant Schemata & AI test-theater detector
 
 Usage:
@@ -240,17 +300,19 @@ Options (check / audit):
   --strict                      Also fail on HIGH-tier boundary/logic survivors & weak assertions
   --format <fmt>                Output format: text | json | markdown | hook (default: text)
   --hook                        Run in <100ms Claude Code Stop hook mode (exit 2 on block)
-  --mutate                      Opt-in warm mutation testing inside --hook mode
+  --cursor-hook                 Run in Cursor .cursor/hooks.json stop hook mode (followup_message JSON)
+  --mutate                      Opt-in warm mutation testing inside --hook / --cursor-hook mode
   --ci                          Alias for --max-mutants 0
   -h, --help                    Show help
   -v, --version                 Show version
 
 Flags (init):
   --claude-hook                 Install <100ms Stop hook into .claude/settings.local.json
+  --cursor-hook                 Install Cursor stop auto-fix loop into .cursor/hooks.json
   --skill                       Install cross-harness SKILL.md into .agents/skills/mutaprobe/
   --mcp                         Add mutaprobe server to .mcp.json
   --gha                         Write .github/workflows/mutaprobe.yml
-  --all                         Install all four integrations
+  --all                         Install all integrations (Claude hook, Cursor hook, skill, MCP, GHA)
 `;
 
 async function main(): Promise<void> {
@@ -276,6 +338,7 @@ async function main(): Promise<void> {
         strict: { type: 'boolean', default: false },
         format: { type: 'string', default: 'text' },
         hook: { type: 'boolean', default: false },
+        'cursor-hook': { type: 'boolean', default: false },
         mutate: { type: 'boolean', default: false },
         ci: { type: 'boolean', default: false },
         'claude-hook': { type: 'boolean', default: false },
@@ -311,11 +374,17 @@ async function main(): Promise<void> {
 
   if (command === 'init') {
     const anyFlag = Boolean(
-      values['claude-hook'] || values.skill || values.mcp || values.gha || values.all,
+      values['claude-hook'] ||
+        values['cursor-hook'] ||
+        values.skill ||
+        values.mcp ||
+        values.gha ||
+        values.all,
     );
     const written = await runInit({
       cwd,
       claudeHook: values['claude-hook'],
+      cursorHook: values['cursor-hook'],
       skill: values.skill,
       mcp: values.mcp,
       gha: values.gha,
@@ -323,6 +392,25 @@ async function main(): Promise<void> {
     });
     console.log(`mutaprobe initialized:\n${written.map((f) => `  - ${f}`).join('\n')}`);
     process.exit(EXIT_CODES.PASS);
+  }
+
+  if (command === 'check' && values['cursor-hook']) {
+    let stdinJson = '';
+    if (!process.stdin.isTTY) {
+      try {
+        stdinJson = fs.readFileSync(0, 'utf8');
+      } catch {
+        stdinJson = '';
+      }
+    }
+    const res = await runCursorStopHook({
+      cwd,
+      stdinJson,
+      mutate: values.mutate,
+      strict: values.strict,
+    });
+    console.log(res.stdout);
+    process.exit(res.exitCode);
   }
 
   if (command === 'check' && values.hook) {

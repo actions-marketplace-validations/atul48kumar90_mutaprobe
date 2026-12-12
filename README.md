@@ -90,14 +90,18 @@ Surviving / Uncovered Mutants:
 
 ## Integrations
 
-### 1. Claude Code `<100ms` Stop Hook
+### 1. Cursor & Claude Code Auto-Fix Stop Hooks
 ```bash
+# Cursor (.cursor/hooks.json — automatic followup_message self-healing loop)
+npx mutaprobe init --cursor-hook
+
+# Claude Code (.claude/settings.local.json — exit 2 Stop hook)
 npx mutaprobe init --claude-hook
 ```
-- Fast-exits `0` in `<30ms` when no test files were modified (never slows down normal chat turns).
-- Runs `<100ms` static theater audit on changed test files and returns `exit 2` with a compact repair block on `CRITICAL` findings.
-- Includes a built-in `.git/mutaprobe-hook-state.json` anti-loop guard (max 2 blocks per unchanged tree hash) so it never traps an agent in an infinite retry loop.
-- Power users who want warm mutation on `Stop` can add `--mutate`.
+- Fast-exits in `<30ms` when no test files were modified (never slows down normal chat turns).
+- Runs `<100ms` static theater audit on changed test files and automatically feeds compact repair findings back into **Cursor** (`followup_message` with `loop_limit: 2`) or **Claude Code** (`exit 2`), repeating until tests are clean.
+- Never hijacks user-aborted turns, and includes a `.git/mutaprobe-hook-state.json` anti-loop guard (max 2 blocks per unchanged tree).
+- Add `--mutate` to the hook command if you also want warm Vitest mutation testing to run automatically on every agent stop.
 
 ### 2. MCP Server (Claude Code, Cursor, Codex, OpenCode)
 ```bash
