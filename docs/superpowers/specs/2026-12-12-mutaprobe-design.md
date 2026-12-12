@@ -1,7 +1,7 @@
-# `mutaprobe` — Design Specification
+# `mutaprobe` — Design Specification (v1 — Lean & High-Signal)
 
 **Date**: 2026-12-12  
-**Status**: Draft for Review  
+**Status**: Approved  
 **Repository**: `/Users/atulkarn/Desktop/mutaprobe`  
 **Package Name**: `mutaprobe` (Node.js ≥ 20, TypeScript, MIT License)
 
@@ -9,231 +9,188 @@
 
 ## 1. Problem & Positioning
 
-AI coding agents (Claude Code, Cursor, Codex, OpenCode) routinely ship pull requests that pass CI with high line coverage while containing **hollow tests** — tests that mock the module under test, omit assertions, only check truthiness, or fail to break when core business logic is inverted.
+AI coding agents (Claude Code, Cursor, Codex, OpenCode) routinely ship pull requests with green CI and high line coverage while containing **hollow tests** — tests that mock the module under test, omit assertions, only check truthiness (`toBeDefined()`), or fail to break when core logic is inverted.
 
-Existing 2026 diff-mutation tools (`mutantgate`, `killdiff`, `proofdiff`, `brakecheck`) rely on copying the repository into temporary shadow directories and cold-booting the test runner once per mutant, causing 15–60s interactive latencies and noisy operator-flip false alarms.
+Existing 2026 diff-mutation tools (`mutantgate`, `killdiff`, `proofdiff`, `brakecheck`) rely on copying the repo into temporary shadow directories and cold-booting the test runner once per mutant, causing 15–60s latencies and noisy operator-flip false alarms. Meanwhile, slow Claude Code hooks (>500ms) get uninstalled within a week.
 
-`mutaprobe` solves both bottlenecks for **TypeScript / JavaScript (`Vitest` and `Jest`)** with two core innovations:
+`mutaprobe` focuses ruthlessly on the **two highest-leverage wins** with minimal complexity:
 
-1. **Warm In-Process Mutant Schemata + Per-Test Hit-Map Routing**: Instruments changed source files *once* in memory using `MagicString` over TypeScript AST byte offsets — zero files written to disk, zero shadow repo copies. A single baseline pass records exactly which tests execute each mutant site (`mutantId -> Set<testId>`), and each covered mutant runs **only those covering tests** with fail-fast (`bail: 1`), cutting interactive runs to **~1–3 seconds**.
-2. **Tiered Semantic Mutants + `<100ms` Static Test-Theater Audit**: Prioritizes high-signal semantic invariants (auth/guard drops, early-return inversions, dropped `await`, swallowed `catch` blocks, nullish guard removals) and AI test-theater smells (self-mocking, zero-assertion tests, deleted assertions, newly skipped tests), while auto-pruning non-behavioral code (types, imports, loggers, UI copy).
+1. **`<100ms` Static AI Test-Theater & Tampering Audit (`mutaprobe audit`)**: Runner-agnostic TypeScript/JavaScript AST check (works on Vitest, Jest, Node, Bun — zero config). Catches self-mocking, zero-assertion tests, deleted assertions, newly added `.skip`/`.only`, tautologies, and weak-only assertions. Fast enough to run safely inside a Claude Code `Stop` hook without adding noticeable latency.
+2. **~50ms/Mutant Warm In-Process Vitest Schemata (`mutaprobe check`)**: Instruments changed source files *once* in memory using an `enforce: 'pre'` Vite `transform` plugin + `MagicString`, switches mutants via Vitest's native `vitest.provide('activeMutant', id)` / `inject('activeMutant')` API across a **single warm Vitest boot**, routes each mutant only to the tests that actually hit that line, and restricts mutations to the **8 highest-signal operators** (zero equivalent-mutant spam, zero disk writes, zero shadow copies).
+
+> **Honest Scope Note (for README & reports)**: Mutation testing proves tests detect regressions against the code *as written*. It does not prove the spec itself was understood (if both code and tests share the same wrong assumption, mutants still die). `mutaprobe` pairs naturally with spec-first workflows like `/grill-me` or TDD.
 
 ---
 
 ## 2. Goals & Non-Goals (v1)
 
 ### Goals
-- **Fast local CLI (`npx mutaprobe`)** supporting working tree, staged changes, and git commit ranges (`--base main`).
-- **Vitest adapter** (programmatic 1-boot warm loop via inline Vite `transform` plugin + setup hit tracker) and **Jest adapter** (warm transform cache + programmatic `runCLI` with targeted `--testNamePattern` + `--bail`).
-- **Static Test-Theater Auditor** running in `<100ms` with zero test execution.
-- **5 distribution surfaces** built on a single shared `runCheck()` engine:
-  1. CLI (`check`, `audit`, `init`, `bench`)
-  2. Claude Code `Stop` hook (`.claude/settings.local.json`) with anti-loop protection
-  3. Cross-harness `SKILL.md` (Claude Code, Cursor, Codex)
-  4. Stdio JSON-RPC 2.0 MCP server (`mutaprobe mcp`)
-  5. GitHub Action (`action.yml`) with sticky PR Markdown report & CI gating
-- **Reproducible benchmark suite (`bench/`)** comparing warm Mutant Schemata vs. shadow-copy per-mutant execution on real Vitest/Jest fixtures.
+- **Lean 4-command CLI (`npx mutaprobe`)**: `check`, `audit`, `init`, `mcp`.
+- **100% runner-agnostic `<100ms` static audit** for all TS/JS repositories.
+- **Native 1-boot Warm Schemata engine for Vitest** (`createVitest` + inline `enforce: 'pre'` Vite transform plugin + native `provide`/`inject` + per-test hit-map routing + `bail: 1`).
+- **5 zero-friction integration surfaces** over one shared `runCheck()` / `runAudit()` core:
+  1. CLI (`npx mutaprobe check`, `npx mutaprobe audit`, `npx mutaprobe init`)
+  2. `<100ms` Claude Code `Stop` hook (runs static `audit` only when test files changed; opt-in `--mutate` flag for power users)
+  3. Cross-harness `SKILL.md` (`npx skills add` for Claude Code, Cursor, Codex)
+  4. Ultra-lean 2-tool stdio JSON-RPC 2.0 MCP server (`audit_tests`, `verify_diff`)
+  5. 1-file GitHub Action (`action.yml`) with sticky Markdown PR report & CI gate
+- **Reproducible benchmark script (`scripts/bench.ts`)** measuring warm in-memory schemata vs. shadow-copy per-mutant execution for the README.
 
 ### Non-Goals (v1)
-- Non-TS/JS languages (Python/Go/Rust adapters are designed for via `RunnerAdapter` & `LanguagePlanner` interfaces, deferred to v1.1+).
-- Whole-repository mutation testing (always diff-scoped or explicitly file-scoped via `--files`).
-- LLM-based mutant generation or LLM judges (v1 is 100% deterministic, offline, zero-API-key).
-- Automatic code patching (reports structured repair cards so the developer or coding agent fixes the tests).
+- Jest/Python/Go/Rust mutation runner adapters (static `audit` already works on Jest/Node/Bun; additional mutation runner adapters plug into `RunnerAdapter` in v1.1+).
+- Whole-repository mutation testing (always diff-scoped or `--files` scoped).
+- LLM calls, cloud accounts, or API keys (100% deterministic and offline).
+- Automatic code patching (outputs compact, actionable repair cards for developers and agents).
 
 ---
 
-## 3. Architecture & Module Boundaries
+## 3. Lean Architecture & Module Boundaries (~10 Focused Files)
 
 ```
 src/
 ├── core/
 │   ├── types.ts              # Canonical data contracts (DiffSpan, MutantSite, TheaterFinding, CheckReport)
 │   ├── diff-slicer.ts        # Parses `git diff -U0` into source vs test changed line spans
-│   ├── theater-auditor.ts    # <100ms TS AST static audit on changed test files
-│   ├── mutant-planner.ts     # TS AST semantic + boundary mutant generator with noise pruning
+│   ├── theater-auditor.ts    # <100ms TS AST static audit (runner-agnostic, works on every TS/JS repo)
+│   ├── mutant-planner.ts     # TS AST planner for the 8 highest-signal semantic & boundary operators
 │   ├── schemata-emitter.ts   # MagicString single-pass in-memory schemata + sourcemap emitter
-│   ├── orchestrator.ts       # Shared `runCheck()` coordinator (tiering, caps, scoring, verdicts)
-│   └── reporter.ts           # Terminal, JSON, Markdown (PR comment), and Hook-feedback formatters
+│   ├── orchestrator.ts       # Shared `runAudit()` and `runCheck()` coordinator (tiering, caps, scoring)
+│   └── reporter.ts           # Compact Terminal, JSON, Markdown (PR comment), and Hook formatters
 ├── runners/
-│   ├── adapter.ts            # `RunnerAdapter` interface + runner auto-detection (`vitest` | `jest`)
-│   ├── runtime-globals.ts    # Tiny injected hit-tracker & mutant-ID runtime helpers (`__M__`, `__H__`)
-│   ├── vitest-adapter.ts     # Programmatic Vitest 1-boot warm schemata runner
-│   └── jest-adapter.ts       # Programmatic Jest warm transform-cache targeted runner
+│   ├── adapter.ts            # `RunnerAdapter` interface + Vitest detection
+│   ├── vitest-setup.ts       # Tiny injected setup file reading `inject('activeMutant')` + recording hits
+│   └── vitest-adapter.ts     # Programmatic 1-boot `createVitest` warm schemata runner (~50ms/mutant)
 ├── integrations/
-│   ├── cli.ts                # Commander-free lightweight CLI (`check`, `audit`, `init`, `mcp`, `bench`)
-│   ├── mcp-server.ts         # Stdio JSON-RPC 2.0 MCP server (`audit_test_theater`, `verify_diff_mutants`, `explain_mutant_gap`)
-│   ├── claude-hook.ts        # Stop-hook handler with tree-hash anti-loop state tracking
-│   └── init.ts               # Safe, idempotent installers (`--claude-hook`, `--skill`, `--mcp`, `--gha`)
+│   ├── cli.ts                # Zero-bloat CLI (`check`, `audit`, `init`, `mcp`)
+│   ├── mcp-server.ts         # Ultra-lean 2-tool stdio JSON-RPC 2.0 MCP server (`audit_tests`, `verify_diff`)
+│   ├── claude-hook.ts        # <100ms Stop hook (test-diff gated + tree-hash anti-loop state)
+│   └── init.ts               # Safe, idempotent setup (`--claude-hook`, `--skill`, `--mcp`, `--gha`, `--all`)
 ├── skills/
 │   └── mutaprobe/SKILL.md    # Cross-harness agent skill
 └── index.ts                  # Public library entry point
 
 action.yml                    # GitHub Action entrypoint
-bench/                        # Reproducible warm-schemata vs shadow-copy benchmark harness
-fixtures/                     # Real Vitest & Jest fixture projects for end-to-end tests
+scripts/bench.ts              # Reproducible Warm Schemata vs Shadow-Copy benchmark (not in user CLI)
+fixtures/vitest-app/          # Real Vitest TypeScript fixture project for e2e tests & benchmarks
 ```
 
-Each core module is pure and independently testable without spawning a test runner. Only `runners/*` interact with Vitest/Jest, and only `integrations/*` handle CLI args, stdio JSON-RPC, hook I/O, or filesystem setup.
+Every `core/*` module is pure and unit-testable without spawning Vitest. Only `runners/vitest-adapter.ts` touches Vitest, and only `integrations/*` handle CLI/MCP/hook/file setup.
 
 ---
 
-## 4. Core Data Flow & Contracts
+## 4. Core Pipeline & Rules
 
 ### 4.1 `diff-slicer`
-- Accepts mode: `working` (unstaged + staged vs `HEAD`), `staged`, `range` (`base..head`, e.g. `origin/main...HEAD`), or explicit `files: string[]`.
-- Runs `git diff -U0 --no-color --diff-filter=AM` to extract added/modified line numbers per file, plus removed lines in test files (needed for `ASSERTION_REMOVED_IN_DIFF`).
-- Classifies files using standard conventions (`*.test.*`, `*.spec.*`, `__tests__/**`) configurable via `.mutaproberc.json`.
-- Filters to `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs` (excluding `.d.ts` and generated/dist directories).
+- Modes: `working` (unstaged + staged vs `HEAD`), `staged`, `range` (`base..head`), or explicit `files: string[]`.
+- Uses `git diff -U0 --no-color --diff-filter=AM` to collect added/modified lines for source files and added + deleted hunks for test files (needed for `ASSERTION_REMOVED_IN_DIFF`).
+- Classifies test files (`*.test.*`, `*.spec.*`, `__tests__/**`) vs. source files (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), excluding `.d.ts`, `dist/`, `build/`, `node_modules/`.
 
-### 4.2 `theater-auditor` (`<100ms`, Static AST)
-Scans changed test files with TypeScript's `ts.createSourceFile` (no full typechecker needed):
+### 4.2 `theater-auditor` (`<100ms`, Static AST — Works on Every TS/JS Repo)
+Uses `ts.createSourceFile` (syntax-only, no typechecker boot):
 
 | Rule ID | Tier | Detection Logic |
 |---|---|---|
-| `SELF_MOCKING_TARGET` | `CRITICAL` | Test file calls `vi.mock(spec)` / `jest.mock(spec)` resolving to the primary source module imported by the same test file (e.g. `auth.test.ts` mocking `./auth`). |
-| `ZERO_ASSERTION_TEST` | `CRITICAL` | `it(...)` / `test(...)` block contains zero assertion calls (`expect`, `assert`, `should`, `toThrow`, custom configured matchers) and no helper call matching `/assert|expect|verify|check/i`. |
-| `ASSERTION_REMOVED_IN_DIFF` | `CRITICAL` | Diff removed one or more `expect(...)` / `assert.*` statements inside an existing test file without replacing them with an equal or greater assertion count in the same hunk. |
-| `TEST_SKIPPED_OR_FOCUSED` | `CRITICAL` | Newly added `.skip`, `.only`, `.todo`, `xit`, `xdescribe`, `fit`, `fdescribe` in diff lines. |
-| `TAUTOLOGY_ASSERTION` | `CRITICAL` | `expect(true).toBe(true)`, `expect(x).toBe(x)` (identical AST text), `expect(1).toEqual(1)`. |
-| `WEAK_ASSERTION_ONLY` | `HIGH` | Every assertion in a test block is exclusively existence/non-throw (`toBeDefined`, `toBeTruthy`, `not.toThrow`, `toBeInstanceOf`) with no value, state, or side-effect check. |
+| `SELF_MOCKING_TARGET` | `CRITICAL` | Test file calls `vi.mock(spec)` / `jest.mock(spec)` targeting the primary source module imported by the same test file (e.g. `auth.test.ts` mocking `./auth`). |
+| `ZERO_ASSERTION_TEST` | `CRITICAL` | `it(...)` / `test(...)` block has zero assertion calls (`expect`, `assert`, `should`, `toThrow`, or helper matching `/assert\|expect\|verify\|check/i`). |
+| `ASSERTION_REMOVED_IN_DIFF` | `CRITICAL` | Existing test file diff removes more assertion statements than it adds in the modified hunks. |
+| `TEST_SKIPPED_OR_FOCUSED` | `CRITICAL` | Diff adds `.skip`, `.only`, `.todo`, `xit`, `xdescribe`, `fit`, or `fdescribe`. |
+| `TAUTOLOGY_ASSERTION` | `CRITICAL` | `expect(true).toBe(true)`, `expect(x).toBe(x)` (identical normalized AST text), `expect(1).toEqual(1)`. |
+| `WEAK_ASSERTION_ONLY` | `HIGH` | Every assertion in a test block is exclusively existence/non-throw (`toBeDefined`, `toBeTruthy`, `not.toThrow`, `toBeInstanceOf`) with no value or behavior check. |
 
-### 4.3 `mutant-planner` (Tiered Semantic + Boundary Mutants)
-Walks the TypeScript AST of each changed source file, intersecting node spans with changed lines:
+### 4.3 `mutant-planner` (8 High-Signal Operators Only)
+Auto-prunes non-behavioral subtrees before scanning: TypeScript type nodes, imports/exports, `console.*` / `logger.*` / `log.*` / `debug(...)`, string literals inside `new Error(...)` or JSX text.
 
-- **Auto-Pruned Subtrees (never mutated)**:
-  - Type nodes (`TypeNode`, `InterfaceDeclaration`, `TypeAliasDeclaration`, `EnumDeclaration` type-only positions)
-  - `ImportDeclaration`, `ExportDeclaration`
-  - Logger/debug calls (`console.*`, `logger.*`, `log.*`, `debug(...)`)
-  - String literals inside `new Error(...)` messages or JSX text nodes
-- **Generated Mutant Operators**:
-
-| Category | Operator ID | Tier | Example Transform |
+| # | Operator ID | Tier | Example Transform |
 |---|---|---|---|
-| Guard / Branch | `GUARD_FORCE_TRUE` / `GUARD_FORCE_FALSE` | `CRITICAL` | `if (isAdmin(u))` → `if (true)` / `if (false)` |
-| Early Exit | `EARLY_RETURN_DROP` | `CRITICAL` | `if (!ok) return null;` → `{}` (skip early guard return) |
-| Error / Throw | `THROW_DROP` | `CRITICAL` | `throw new AuthError(...)` → `undefined` |
-| Async Safety | `AWAIT_DROP` | `CRITICAL` | `await saveRecord(x)` → `saveRecord(x)` |
-| Error Handling | `CATCH_SWALLOW` | `CRITICAL` | `catch (e) { handle(e); }` → `catch (e) {}` |
-| Null Safety | `NULLISH_FALLBACK_DROP` | `CRITICAL` | `a ?? fallback` → `a` |
-| Boundary | `BOUNDARY_SHIFT` | `HIGH` | `<` ↔ `<=`, `>` ↔ `>=` |
-| Equality | `EQUALITY_FLIP` | `HIGH` | `===` ↔ `!==`, `==` ↔ `!=` |
-| Logical | `LOGICAL_OP_FLIP` / `NEGATION_DROP` | `HIGH` | `&&` ↔ `||`, `!cond` → `cond` |
-| Return Value | `RETURN_BOOL_FLIP` / `RETURN_EMPTY` | `HIGH` | `return true` → `return false`; `return items` → `return []` |
+| 1 | `GUARD_FORCE_TRUE` / `GUARD_FORCE_FALSE` | `CRITICAL` | `if (isAdmin(u))` → `if (true)` / `if (false)` |
+| 2 | `EARLY_RETURN_DROP` | `CRITICAL` | `if (!ok) return null;` → skip early exit |
+| 3 | `THROW_DROP` | `CRITICAL` | `throw new AuthError(...)` → no-op |
+| 4 | `AWAIT_DROP` | `CRITICAL` | `await saveRecord(x)` → `saveRecord(x)` |
+| 5 | `CATCH_SWALLOW` | `CRITICAL` | `catch (e) { handle(e); }` → `catch (e) {}` |
+| 6 | `BOUNDARY_SHIFT` | `HIGH` | `<` ↔ `<=`, `>` ↔ `>=` |
+| 7 | `EQUALITY_FLIP` | `HIGH` | `===` ↔ `!==`, `==` ↔ `!=` |
+| 8 | `LOGICAL_OR_RETURN_FLIP` | `HIGH` | `&&` ↔ `||`, `!cond` → `cond`, `return true` ↔ `return false`, `a ?? b` → `a` |
 
-- **Top-Level Tagging**: Nodes not enclosed inside a function, method, getter/setter, or arrow function are tagged `isTopLevel: true` so runner adapters know module invalidation is required.
-- **Budget Prioritization**: When total mutants exceed `maxMutants` (default `30` interactive, `0`/unlimited in CI), `CRITICAL` mutants are selected first, evenly spread across changed files before `HIGH` mutants.
+- **Top-level tagging**: Expressions outside any function/method/arrow body are tagged `isTopLevel: true`.
+- **Interactive cap**: Default `--max-mutants 30` (CI default `0` = unlimited), prioritizing `CRITICAL` operators first, balanced across changed files.
+- **Deterministic ordering**: Files sorted lexicographically, mutants sorted by `(file, line, col, operatorId)` so repeated runs on unchanged code always produce identical counts and IDs.
 
 ### 4.4 `schemata-emitter` (`MagicString`)
-Given source text and `MutantSite[]` for a file:
-- Resolves nested mutant sites cleanly (nested expressions wrap bottom-up via `MagicString.prependLeft` / `appendRight` so outer and inner mutants never corrupt each other's offsets).
-- Emits a tiny runtime expression per expression mutant:
+- Single-pass `MagicString` rewrite preserving exact line numbers & sourcemaps, never writing to the user's repo.
+- Expression mutant wrapper:
   ```ts
   (__MP_H__(7), globalThis.__MP_M__ === 7 ? (mutatedExpr) : (originalExpr))
   ```
-- Emits a branch wrapper for statement-level mutants (`EARLY_RETURN_DROP`, `THROW_DROP`, `CATCH_SWALLOW`):
+- Statement mutant wrapper (`EARLY_RETURN_DROP`, `THROW_DROP`, `CATCH_SWALLOW`):
   ```ts
   if ((__MP_H__(8), globalThis.__MP_M__ !== 8)) { throw new AuthError("denied"); }
   ```
-- Injects a 3-line header calling `globalThis.__MP_HIT__?.(id)` when `globalThis.__MP_M__ === 0` (zero overhead during mutant kill passes when `__MP_M__ !== 0`).
-- Returns `{ code, map }` with exact source map preservation.
+- `__MP_H__(id)` records hits only during baseline (`__MP_M__ === 0`), adding zero overhead during kill passes.
 
 ---
 
-## 5. Warm Runner Adapters
+## 5. Warm Vitest Adapter (1-Boot, ~50ms/Mutant)
 
-### 5.1 `RunnerAdapter` Interface
-```ts
-export interface RunnerAdapter {
-  readonly name: 'vitest' | 'jest';
-  detect(cwd: string): Promise<boolean>;
-  runBaseline(plan: SchemataPlan, options: RunnerOptions): Promise<BaselineResult>;
-  runMutant(mutant: MutantSite, coveringTests: TestRef[], options: RunnerOptions): Promise<MutantOutcome>;
-  dispose(): Promise<void>;
-}
-```
-
-### 5.2 Vitest Adapter (1-Boot Warm Schemata)
-1. Starts Vitest programmatically via `createVitest('test', { watch: false, bail: 0, ... })` while injecting:
-   - An inline Vite plugin whose `transform(code, id)` checks `plan.filesByAbsPath.get(id)` and returns the pre-computed `schemata-emitter` `{ code, map }`.
-   - A lightweight `setupFiles` module communicating via two ephemeral files in `os.tmpdir()` (`mutaprobe-<runId>.state` and `mutaprobe-<runId>.hits.ndjson`), which works identically across Vitest's `threads`, `forks`, and `vmThreads` pools without relying on private Vitest RPC internals:
-     - In `beforeEach`, reads the 4-byte state file to set `globalThis.__MP_M__` and sets `globalThis.__MP_ACTIVE_TEST__ = { file, fullName }`.
-     - During baseline (`__MP_M__ === 0`), flushes recorded `mutantId -> testId` hits to the NDJSON hits file in `afterAll`.
-2. **Baseline Pass (`__MP_M__ = 0`)**: Resolves related test files via Vitest's module dependency graph (falling back to project test files if no graph match) and executes them once.
-   - If baseline fails → returns `status: 'BASELINE_FAILED'` and disposes cleanly.
-   - Builds `hitMap: Map<number, TestRef[]>`. Any mutant with `hitMap.get(id).length === 0` is immediately scored `NO_COVERAGE` (counts as `CRITICAL` gap; 0 extra test runs).
-3. **Warm Kill Loop**: Keeps the Vitest server & transformed module graph alive. For each covered mutant `id`:
-   - If `mutant.isTopLevel`, invalidates the file in `vitest.vite.moduleGraph`.
-   - Writes `String(id)` to the control state file (`<0.05ms`).
-   - Runs **only** `coveringTests` (filtered by test file + `testNamePattern` with `bail: 1`).
-   - Adaptive timeout `max(3000ms, baselineTestMs * 5)` → timeout scores `KILLED_TIMEOUT`.
-   - First failing assertion immediately halts the mutant run and scores `KILLED` (recording `killedBy: TestRef`).
-   - If all covering tests pass → scores `SURVIVED`.
-
-### 5.3 Jest Adapter (Warm Transform Cache + Targeted Routing)
-1. Auto-detects Jest config (`jest.config.*` or `package.json#jest`).
-2. Writes a minimal ephemeral config wrapper in `os.tmpdir()` (never modifying user repo files) that:
-   - Wraps the project's existing JS/TS transformer (`ts-jest`, `@swc/jest`, `babel-jest`) so changed source files pass through `schemata-emitter` **once** into Jest's persistent transform cache.
-   - Injects a tiny `setupFilesAfterEnv` hit-tracker + custom JSON reporter communicating via temp IPC file.
-3. **Baseline Pass (`__MP_M__ = 0`)**: Runs `findRelatedTests` for changed source files once to confirm green baseline and record `{ mutantId -> TestRef[] }`.
-4. **Targeted Kill Loop**: Dispatches covered mutants across a bounded worker pool (`--concurrency`, default `Math.min(4, cpus)`), passing `MUTANT_ID=<id>`, exact covering test file paths, `--testNamePattern`, `--bail`, and `--cache` so TypeScript is never re-compiled.
+1. Boots Vitest once via `createVitest('test', { watch: false, bail: 0, coverage: { enabled: false }, ... }, { plugins: [mutaprobePrePlugin] })`:
+   - `mutaprobePrePlugin` (`enforce: 'pre'`) intercepts `transform(code, id)` **only** for `changedSourceFiles` and returns `{ code, map }` from `schemata-emitter` (leaving TS/JSX stripping to Vite's native pipeline).
+   - Prepends `vitest-setup.ts` to each project's `setupFiles`.
+2. **Native `provide` / `inject` Switching (Zero Temp State Files)**:
+   - Orchestrator calls `vitest.provide('mutaprobeActiveMutant', id)` (`0` for baseline, `mutant.id` for kill passes).
+   - `vitest-setup.ts` reads `inject('mutaprobeActiveMutant')` into `globalThis.__MP_M__`, tracks the current test ID in `beforeEach`, and writes baseline `{ mutantId -> testIds[] }` hits into `task.meta.mutaprobeHits` (standard Vitest task metadata — works cleanly across pools without custom IPC files).
+3. **Pass 1 (Baseline, `id = 0`)**: Runs related test files (`related: changedSourceFiles`, falling back to full project tests if none directly import the changed file).
+   - If baseline fails → exits immediately with `BASELINE_FAILED` (`exit 3`).
+   - Collects `hitMap: Map<number, TestRef[]>`. Any mutant with `0` hits is immediately marked `NO_COVERAGE` (`CRITICAL`, 0 extra runs).
+4. **Pass 2 (Warm Kill Loop)**: Keeps the same Vitest instance & compiled transform cache warm. For each covered mutant `id`:
+   - Calls `vitest.provide('mutaprobeActiveMutant', id)` (and `vitest.invalidateFile(mutant.file)` only if `mutant.isTopLevel` under `isolate: false`).
+   - Runs **only** `coveringTests` (filtered by covering test files + `testNamePattern` with `bail: 1`).
+   - Adaptive timeout `max(3000ms, baselineTestMs * 5)` → `KILLED_TIMEOUT`.
+   - First failing test stops execution immediately → `KILLED` (`killedBy: TestRef`).
+   - All covering tests pass → `SURVIVED`.
+5. Disposes Vitest cleanly via `await vitest.close()`.
 
 ---
 
-## 6. Scoring, Verdicts & Error Handling
+## 6. Scoring, Verdicts & Guardrails
 
 ### Test Truth Score
 $$\text{TruthScore} = \begin{cases} 100 & \text{if } N_{\text{mutants}} = 0 \text{ and no theater smells} \\ \left\lfloor 100 \times \frac{N_{\text{killed}} + N_{\text{timeout}}}{N_{\text{total}}} \right\rfloor & \text{otherwise} \end{cases}$$
 
-### Verdict & Exit Codes
-- `0` (`PASS`): Zero `CRITICAL` theater smells, zero `NO_COVERAGE` critical branches, zero `CRITICAL` surviving mutants (and in `--strict` mode, zero `HIGH` survivors).
-- `1` (`FAIL` — CLI/CI) / `2` (`BLOCK` — Claude Code Stop Hook): At least one blocking finding.
-- `3` (`BASELINE_FAILED`): Existing test suite fails before any mutation is applied.
-- `4` (`CONFIG_ERROR`): Unsupported runner, not a git repo, or invalid flags.
+### Exit Codes
+- `0` (`PASS` / `NO_EXECUTABLE_CHANGES`): No blocking findings (docs/types/config-only diffs return `0` in `<50ms`).
+- `1` (`FAIL` — CLI/CI) / `2` (`BLOCK` — Claude Code Stop Hook): At least one `CRITICAL` theater smell, `NO_COVERAGE` critical branch, or `CRITICAL` surviving mutant (or `HIGH` survivor when `--strict` is set).
+- `3` (`BASELINE_FAILED`): Existing tests fail before mutation.
+- `4` (`CONFIG_ERROR`): Not a git repo, missing Vitest for `check`, or invalid CLI args.
 
-### Reliability Guardrails
-- **No executable changes**: Docs, CSS, lockfiles, or type-only diffs exit `0` in `<50ms` (`NO_EXECUTABLE_CHANGES`).
-- **Baseline flake verification**: If a mutant run fails in a test unrelated to the mutant's file or throws a runner-crash error, re-verifies with `__MP_M__ = 0`; if clean run also fails, classifies as `INCONCLUSIVE` rather than falsely claiming `KILLED`.
-- **Stop Hook Anti-Loop**: Persists `{ treeHash, blockCount }` in `.git/mutaprobe-hook-state.json` (gitignored / inside `.git`). If Claude triggers `Stop` twice with the same `treeHash` (or hits `maxHookBlocks: 2` in one session), prints a concise warning and exits `0` so the human takes over instead of looping forever.
+### Anti-Silent-Skip Guarantee
+Every report explicitly records `{ mode, baseRef, filesScanned, mutantsGenerated, mutantsTested, elapsedMs }` so reviewers and CI can tell the difference between *"0 mutants because only README changed"* vs. *"18/18 mutants killed in 1.9s"*.
 
 ---
 
 ## 7. Integration Surfaces
 
-### 7.1 CLI (`npx mutaprobe`)
-- `mutaprobe check [--base <ref>] [--staged] [--files <glob...>] [--runner vitest|jest] [--max-mutants <n>] [--strict] [--format text|json|markdown] [--ci]`
-- `mutaprobe audit [--base <ref>] [--staged] [--format text|json]` (`<100ms` static theater scan only)
-- `mutaprobe init [--claude-hook] [--skill] [--mcp] [--gha] [--all]`
-- `mutaprobe mcp` (starts stdio JSON-RPC 2.0 server)
-- `mutaprobe bench [--fixture <path>]` (runs reproducible Warm Schemata vs. Shadow-Copy timing comparison)
-
-### 7.2 MCP Server Tools (`mutaprobe mcp`)
-1. `audit_test_theater({ base?: string, staged?: boolean })` → returns structured `TheaterFinding[]` (`<100ms`).
-2. `verify_diff_mutants({ base?: string, staged?: boolean, maxMutants?: number, strict?: boolean })` → runs full schemata check and returns `CheckReport` (truth score, survivors with `file:line`, original vs mutated code, covering tests).
-3. `explain_mutant_gap({ file: string, line: number, operatorId: string })` → deterministic AST context + concrete assertion hint (e.g., *"Guard `if (!user.isAdmin)` at `src/auth.ts:42` survived removal. Add a test calling `deleteWorkspace` with `user.isAdmin = false` asserting a rejected error / 403 response."*).
-
-### 7.3 Claude Code `Stop` Hook & `SKILL.md`
-- `mutaprobe init --claude-hook` registers a non-destructive `Stop` hook in `.claude/settings.local.json` invoking `npx --no-install mutaprobe check --hook` (or resolved local/global bin).
-- On `exit 2`, prints a compact `<40-line` agent-optimized repair block so Claude immediately fixes the exact weak test without wasting context tokens.
-- `skills/mutaprobe/SKILL.md` ships inside the repo for `npx skills add <owner>/mutaprobe` (Claude Code, Cursor, Codex).
-
-### 7.4 GitHub Action (`action.yml`)
-- Composite action accepting inputs: `base-ref` (default `github.base_ref`), `strict` (default `false`), `max-mutants` (default `0`), `comment` (default `true`).
-- Runs `mutaprobe check --ci --format json`, renders Markdown PR card, and creates/updates a single sticky PR comment tagged `<!-- mutaprobe-report -->`.
+1. **CLI (`npx mutaprobe`)**:
+   - `mutaprobe check [--base <ref>] [--staged] [--files <glob...>] [--max-mutants <n>] [--strict] [--format text|json|markdown] [--ci]`
+   - `mutaprobe audit [--base <ref>] [--staged] [--format text|json]`
+   - `mutaprobe init [--claude-hook] [--skill] [--mcp] [--gha] [--all]`
+   - `mutaprobe mcp`
+2. **Claude Code `Stop` Hook (`<100ms` by default)**:
+   - Installed into `.claude/settings.local.json`.
+   - Fast-exits `0` in `<30ms` if `git diff` touched no test files.
+   - Runs static `audit` (`<100ms`) on changed tests; exits `2` with a compact `<25-line` repair block if `CRITICAL` theater smells are found.
+   - Tracks `{ treeHash, blockCount }` in `.git/mutaprobe-hook-state.json` (max 2 blocks per unchanged tree) so it can never trap an agent in an infinite retry loop.
+   - Optional `--mutate` flag lets power users opt into running warm mutation on `Stop`.
+3. **Cross-Harness `SKILL.md` (`skills/mutaprobe/SKILL.md`)**:
+   - Teaches Claude Code / Cursor / Codex to invoke `mutaprobe check` (or MCP `verify_diff`) right before finalizing a feature or PR and kill every `CRITICAL` surviving mutant.
+4. **Ultra-Lean 2-Tool MCP Server (`mutaprobe mcp`, stdio JSON-RPC 2.0)**:
+   - `audit_tests({ base?, staged? })` → `<100ms` static theater findings.
+   - `verify_diff({ base?, staged?, maxMutants?, strict? })` → full warm schemata report with inline deterministic repair hint per survivor (zero extra tool schemas to bloat agent context).
+5. **GitHub Action (`action.yml`)**:
+   - Runs `mutaprobe check --ci --format json`, renders a clean Markdown report, and creates/updates a single sticky PR comment tagged `<!-- mutaprobe-report -->`.
 
 ---
 
-## 8. Testing & Benchmark Verification Strategy
+## 8. Verification & Benchmark Plan
 
-1. **Unit Tests (`tests/core/*.test.ts`)**:
-   - `diff-slicer`: unstaged, staged, range, renamed files, test-vs-source classification.
-   - `theater-auditor`: every smell rule (positive + negative cases, ensuring valid custom assertion helpers aren't false-flagged).
-   - `mutant-planner`: every semantic & boundary operator, nested expressions, top-level tagging, noise pruning (loggers/types/imports).
-   - `schemata-emitter`: valid TypeScript/JS output, nested mutant isolation, source-map line accuracy, zero mutation when `__MP_M__ === 0`.
-2. **End-to-End Fixture Repos (`fixtures/vitest-app`, `fixtures/jest-app`)**:
-   - Real multi-file TypeScript apps with planted AI-generated PR diffs covering: self-mocked unit tests, assertionless tests, surviving auth-guard bypass, surviving boundary bug, uncovered branch, infinite-loop timeout mutant, and clean 100%-killed PR.
-   - Automated tests verify CLI exit codes, JSON/Markdown output, MCP stdio JSON-RPC round-trips, and Stop-hook anti-loop behavior.
-3. **Reproducible Benchmark Suite (`bench/`)**:
-   - Runs identical diffs on fixture repos comparing:
-     - **Baseline A**: Naive shadow-copy per-mutant execution (copy repo + cold boot per mutant).
-     - **Baseline B**: `mutaprobe` Warm Schemata + Per-Test Hit-Map Routing.
-   - Outputs wall-clock time, speedup factor, mutants/sec, and exact reproduction commands for the GitHub README.
+1. **Unit Tests (`tests/core/*.test.ts`)**: Golden AST fixtures for `diff-slicer`, `theater-auditor`, `mutant-planner`, `schemata-emitter`, `reporter`, and `claude-hook` anti-loop logic.
+2. **E2E Fixture Tests (`fixtures/vitest-app/`)**: Real multi-file TypeScript Vitest repo with planted AI failure diffs (self-mocking, zero-assertion, deleted assertion, surviving auth-guard bypass, surviving boundary bug, uncovered branch, infinite-loop timeout, clean 100%-killed diff) testing CLI, MCP stdio JSON-RPC, and Stop hook end-to-end.
+3. **Reproducible Benchmark (`scripts/bench.ts`)**: Compares `mutaprobe` Warm Schemata vs. naive shadow-copy per-mutant execution on `fixtures/vitest-app/` and logs exact wall-clock speedups for the GitHub README.
