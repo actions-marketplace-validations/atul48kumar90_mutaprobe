@@ -1,0 +1,5 @@
+{
+  "name": "mutaprobe-fixture-vitest",
+  "private": true,
+  "type": "module"
+}
