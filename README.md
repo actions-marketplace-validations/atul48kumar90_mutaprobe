@@ -90,18 +90,24 @@ Surviving / Uncovered Mutants:
 
 ## Integrations
 
-### 1. Cursor & Claude Code Auto-Fix Stop Hooks
+### 1. Universal Auto-Fix Stop Hooks (All 5 Major Coding Agents)
 ```bash
-# Cursor (.cursor/hooks.json — automatic followup_message self-healing loop)
-npx mutaprobe init --cursor-hook
+npx mutaprobe init --all            # Wires all 5 agents + SKILL.md + MCP + GitHub Action
 
-# Claude Code (.claude/settings.local.json — exit 2 Stop hook)
-npx mutaprobe init --claude-hook
+# Or install per agent:
+npx mutaprobe init --claude         # Claude Code CLI (.claude/settings.local.json + .mcp.json)
+npx mutaprobe init --cursor         # Cursor (.cursor/hooks.json + .mcp.json)
+npx mutaprobe init --codex          # OpenAI Codex CLI (.codex/hooks.json + .codex/config.toml)
+npx mutaprobe init --antigravity    # Google Antigravity (.agents/hooks.json + .agents/mcp_config.json)
+npx mutaprobe init --copilot        # GitHub Copilot CLI (.github/hooks/mutaprobe.json + .mcp.json)
 ```
 - Fast-exits in `<30ms` when no test files were modified (never slows down normal chat turns).
-- Runs `<100ms` static theater audit on changed test files and automatically feeds compact repair findings back into **Cursor** (`followup_message` with `loop_limit: 2`) or **Claude Code** (`exit 2`), repeating until tests are clean.
+- Runs `<100ms` static theater audit on changed test files and speaks each harness's native Stop-hook protocol:
+  - **Cursor**: `{ "followup_message": "..." }` (`loop_limit: 2`)
+  - **OpenAI Codex CLI & GitHub Copilot CLI**: `{ "decision": "block", "reason": "..." }`
+  - **Claude Code CLI & Google Antigravity**: `exit 2` + compact stderr repair block
 - Never hijacks user-aborted turns, and includes a `.git/mutaprobe-hook-state.json` anti-loop guard (max 2 blocks per unchanged tree).
-- Add `--mutate` to the hook command if you also want warm Vitest mutation testing to run automatically on every agent stop.
+- Add `--mutate` to any hook command if you also want warm Vitest mutation testing to run automatically on every agent stop.
 
 ### 2. MCP Server (Claude Code, Cursor, Codex, OpenCode)
 ```bash
@@ -150,7 +156,7 @@ Auto-prunes types, imports, comments, `console.*`/`logger.*`, `new Error(...)` m
 ```text
 mutaprobe [check] [--base <ref>] [--staged] [--files <path>] [--max-mutants <n>] [--strict] [--format text|json|markdown|hook] [--ci]
 mutaprobe audit   [--base <ref>] [--staged] [--files <path>] [--strict] [--format text|json]
-mutaprobe init    [--claude-hook] [--skill] [--mcp] [--gha] [--all]
+mutaprobe init    [--claude] [--cursor] [--codex] [--antigravity] [--copilot] [--skill] [--mcp] [--gha] [--all]
 mutaprobe mcp
 ```
 

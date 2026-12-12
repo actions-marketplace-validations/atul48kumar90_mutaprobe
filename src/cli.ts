@@ -10,7 +10,12 @@ import { EXIT_CODES, formatReport, runAudit, runCheck, type ReportFormat } from 
 import { startMcpServer } from './mcp.js';
 
 const HOOK_COMMAND = 'npx --no-install mutaprobe check --hook';
-const CURSOR_HOOK_COMMAND = 'npx --no-install mutaprobe check --cursor-hook';
+const CURSOR_HOOK_COMMAND = 'npx --no-install mutaprobe check --hook --agent cursor';
+const CODEX_HOOK_COMMAND = 'npx --no-install mutaprobe check --hook --agent codex';
+const ANTIGRAVITY_HOOK_COMMAND = 'npx --no-install mutaprobe check --hook --agent antigravity';
+const COPILOT_HOOK_COMMAND = 'npx --no-install mutaprobe check --hook --agent copilot';
+
+export type HookAgent = 'claude' | 'cursor' | 'codex' | 'antigravity' | 'copilot';
 
 const GHA_WORKFLOW = `name: mutaprobe
 
@@ -75,6 +80,9 @@ export interface InitOptions {
   cwd: string;
   claudeHook?: boolean;
   cursorHook?: boolean;
+  codex?: boolean;
+  antigravity?: boolean;
+  copilot?: boolean;
   skill?: boolean;
   mcp?: boolean;
   gha?: boolean;
@@ -144,6 +152,97 @@ export async function runInit(options: InitOptions): Promise<string[]> {
       fs.writeFileSync(cursorHooksPath, `${JSON.stringify(cfg, null, 2)}\n`);
     }
     written.push('.cursor/hooks.json');
+  }
+
+  if (all || options.codex) {
+    const codexHooksPath = path.join(cwd, '.codex', 'hooks.json');
+    fs.mkdirSync(path.dirname(codexHooksPath), { recursive: true });
+    let cfg: Record<string, any> = { hooks: {} };
+    if (fs.existsSync(codexHooksPath)) {
+      try {
+        cfg = JSON.parse(fs.readFileSync(codexHooksPath, 'utf8')) as Record<string, any>;
+      } catch {
+        cfg = { hooks: {} };
+      }
+    }
+    cfg.hooks = cfg.hooks ?? {};
+    const stopHooks: any[] = Array.isArray(cfg.hooks.Stop) ? cfg.hooks.Stop : [];
+    const exists = stopHooks.some(
+      (e) =>
+        Array.isArray(e?.hooks) &&
+        e.hooks.some((h: any) => typeof h?.command === 'string' && h.command.includes('mutaprobe')),
+    );
+    if (!exists) {
+      stopHooks.push({ hooks: [{ type: 'command', command: CODEX_HOOK_COMMAND }] });
+      cfg.hooks.Stop = stopHooks;
+      fs.writeFileSync(codexHooksPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    }
+    written.push('.codex/hooks.json');
+
+    const codexTomlPath = path.join(cwd, '.codex', 'config.toml');
+    const existingToml = fs.existsSync(codexTomlPath) ? fs.readFileSync(codexTomlPath, 'utf8') : '';
+    if (!existingToml.includes('[mcp_servers.mutaprobe]')) {
+      const block = `\n[mcp_servers.mutaprobe]\ncommand = "npx"\nargs = ["-y", "mutaprobe", "mcp"]\n`;
+      fs.writeFileSync(codexTomlPath, `${existingToml.trimEnd()}${existingToml.trim() ? '\n' : ''}${block.trimStart()}`);
+    }
+    written.push('.codex/config.toml');
+  }
+
+  if (all || options.antigravity) {
+    const agyHooksPath = path.join(cwd, '.agents', 'hooks.json');
+    fs.mkdirSync(path.dirname(agyHooksPath), { recursive: true });
+    let cfg: Record<string, any> = {};
+    if (fs.existsSync(agyHooksPath)) {
+      try {
+        cfg = JSON.parse(fs.readFileSync(agyHooksPath, 'utf8')) as Record<string, any>;
+      } catch {
+        cfg = {};
+      }
+    }
+    const stopHooks: any[] = Array.isArray(cfg.Stop) ? cfg.Stop : [];
+    const exists = stopHooks.some(
+      (e) => typeof e?.command === 'string' && e.command.includes('mutaprobe'),
+    );
+    if (!exists) {
+      stopHooks.push({ command: ANTIGRAVITY_HOOK_COMMAND, timeout: 15 });
+      cfg.Stop = stopHooks;
+      fs.writeFileSync(agyHooksPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    }
+    written.push('.agents/hooks.json');
+
+    const agyMcpPath = path.join(cwd, '.agents', 'mcp_config.json');
+    let mcpCfg: Record<string, any> = {};
+    if (fs.existsSync(agyMcpPath)) {
+      try {
+        mcpCfg = JSON.parse(fs.readFileSync(agyMcpPath, 'utf8')) as Record<string, any>;
+      } catch {
+        mcpCfg = {};
+      }
+    }
+    mcpCfg.mcpServers = mcpCfg.mcpServers ?? {};
+    mcpCfg.mcpServers.mutaprobe = { command: 'npx', args: ['-y', 'mutaprobe', 'mcp'] };
+    fs.writeFileSync(agyMcpPath, `${JSON.stringify(mcpCfg, null, 2)}\n`);
+    written.push('.agents/mcp_config.json');
+  }
+
+  if (all || options.copilot) {
+    const copilotHooksPath = path.join(cwd, '.github', 'hooks', 'mutaprobe.json');
+    fs.mkdirSync(path.dirname(copilotHooksPath), { recursive: true });
+    const copilotHook = {
+      version: 1,
+      hooks: {
+        agentStop: [
+          {
+            type: 'command',
+            command: COPILOT_HOOK_COMMAND,
+            bash: COPILOT_HOOK_COMMAND,
+            powershell: COPILOT_HOOK_COMMAND,
+          },
+        ],
+      },
+    };
+    fs.writeFileSync(copilotHooksPath, `${JSON.stringify(copilotHook, null, 2)}\n`);
+    written.push('.github/hooks/mutaprobe.json');
   }
 
   if (all || options.skill) {
@@ -251,37 +350,61 @@ export async function runClaudeStopHook(options: {
   return { exitCode: EXIT_CODES.HOOK_BLOCK, output: formatReport(report, 'hook') };
 }
 
-export async function runCursorStopHook(options: {
+export async function runAgentStopHook(options: {
   cwd: string;
+  agent: HookAgent;
   stdinJson?: string;
   mutate?: boolean;
   strict?: boolean;
-}): Promise<{ exitCode: number; stdout: string }> {
-  // Never hijack aborted/errored turns; only follow up on normal agent completion
-  if (options.stdinJson) {
+}): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const { cwd, agent, stdinJson, mutate, strict } = options;
+
+  if (stdinJson) {
     try {
-      const payload = JSON.parse(options.stdinJson) as { status?: string };
+      const payload = JSON.parse(stdinJson) as { status?: string };
       if (payload.status && payload.status !== 'completed') {
-        return { exitCode: EXIT_CODES.PASS, stdout: '{}' };
+        return { exitCode: EXIT_CODES.PASS, stdout: agent === 'cursor' || agent === 'codex' || agent === 'copilot' ? '{}' : '', stderr: '' };
       }
     } catch {
       // ignore non-JSON stdin
     }
   }
 
-  const res = await runClaudeStopHook({
-    cwd: options.cwd,
-    mutate: options.mutate,
-    strict: options.strict,
-  });
+  const res = await runClaudeStopHook({ cwd, mutate, strict });
+  const blocked = res.exitCode === EXIT_CODES.HOOK_BLOCK && Boolean(res.output);
 
-  if (res.exitCode === EXIT_CODES.HOOK_BLOCK && res.output) {
+  if (agent === 'cursor') {
     return {
       exitCode: EXIT_CODES.PASS,
-      stdout: JSON.stringify({ followup_message: res.output }),
+      stdout: blocked ? JSON.stringify({ followup_message: res.output }) : '{}',
+      stderr: '',
     };
   }
-  return { exitCode: EXIT_CODES.PASS, stdout: '{}' };
+
+  if (agent === 'codex' || agent === 'copilot') {
+    return {
+      exitCode: EXIT_CODES.PASS,
+      stdout: blocked ? JSON.stringify({ decision: 'block', reason: res.output }) : '{}',
+      stderr: '',
+    };
+  }
+
+  // claude & antigravity: exit 2 with stderr message to block and return feedback
+  return {
+    exitCode: res.exitCode,
+    stdout: blocked ? '' : res.output,
+    stderr: blocked ? res.output : '',
+  };
+}
+
+export async function runCursorStopHook(options: {
+  cwd: string;
+  stdinJson?: string;
+  mutate?: boolean;
+  strict?: boolean;
+}): Promise<{ exitCode: number; stdout: string }> {
+  const res = await runAgentStopHook({ ...options, agent: 'cursor' });
+  return { exitCode: res.exitCode, stdout: res.stdout };
 }
 
 const HELP = `mutaprobe — sub-second Mutant Schemata & AI test-theater detector
@@ -299,20 +422,24 @@ Options (check / audit):
   --max-mutants <n>             Max mutants to test (default 30; 0 = unlimited)
   --strict                      Also fail on HIGH-tier boundary/logic survivors & weak assertions
   --format <fmt>                Output format: text | json | markdown | hook (default: text)
-  --hook                        Run in <100ms Claude Code Stop hook mode (exit 2 on block)
-  --cursor-hook                 Run in Cursor .cursor/hooks.json stop hook mode (followup_message JSON)
-  --mutate                      Opt-in warm mutation testing inside --hook / --cursor-hook mode
+  --hook                        Run in <100ms agent Stop hook mode (works with --agent)
+  --agent <name>                Hook protocol: claude | cursor | codex | antigravity | copilot (default: claude)
+  --cursor-hook                 Alias for --hook --agent cursor
+  --mutate                      Opt-in warm mutation testing inside --hook mode
   --ci                          Alias for --max-mutants 0
   -h, --help                    Show help
   -v, --version                 Show version
 
 Flags (init):
-  --claude-hook                 Install <100ms Stop hook into .claude/settings.local.json
-  --cursor-hook                 Install Cursor stop auto-fix loop into .cursor/hooks.json
-  --skill                       Install cross-harness SKILL.md into .agents/skills/mutaprobe/
-  --mcp                         Add mutaprobe server to .mcp.json
+  --claude-hook / --claude      Install Claude Code Stop hook (.claude/settings.local.json)
+  --cursor-hook / --cursor      Install Cursor auto-fix stop hook (.cursor/hooks.json)
+  --codex                       Install Codex CLI Stop hook (.codex/hooks.json) & MCP (.codex/config.toml)
+  --antigravity                 Install Antigravity Stop hook (.agents/hooks.json) & MCP (.agents/mcp_config.json)
+  --copilot                     Install GitHub Copilot CLI hook (.github/hooks/mutaprobe.json)
+  --skill                       Install cross-harness SKILL.md (.agents/skills/mutaprobe/SKILL.md)
+  --mcp                         Add mutaprobe MCP server to .mcp.json (Claude Code, Cursor, Copilot)
   --gha                         Write .github/workflows/mutaprobe.yml
-  --all                         Install all integrations (Claude hook, Cursor hook, skill, MCP, GHA)
+  --all                         Install all agent hooks, MCP configs, skill, and GitHub Action
 `;
 
 async function main(): Promise<void> {
@@ -338,10 +465,16 @@ async function main(): Promise<void> {
         strict: { type: 'boolean', default: false },
         format: { type: 'string', default: 'text' },
         hook: { type: 'boolean', default: false },
+        agent: { type: 'string', default: 'claude' },
         'cursor-hook': { type: 'boolean', default: false },
         mutate: { type: 'boolean', default: false },
         ci: { type: 'boolean', default: false },
         'claude-hook': { type: 'boolean', default: false },
+        claude: { type: 'boolean', default: false },
+        cursor: { type: 'boolean', default: false },
+        codex: { type: 'boolean', default: false },
+        antigravity: { type: 'boolean', default: false },
+        copilot: { type: 'boolean', default: false },
         skill: { type: 'boolean', default: false },
         mcp: { type: 'boolean', default: false },
         gha: { type: 'boolean', default: false },
@@ -375,7 +508,12 @@ async function main(): Promise<void> {
   if (command === 'init') {
     const anyFlag = Boolean(
       values['claude-hook'] ||
+        values.claude ||
         values['cursor-hook'] ||
+        values.cursor ||
+        values.codex ||
+        values.antigravity ||
+        values.copilot ||
         values.skill ||
         values.mcp ||
         values.gha ||
@@ -383,10 +521,13 @@ async function main(): Promise<void> {
     );
     const written = await runInit({
       cwd,
-      claudeHook: values['claude-hook'],
-      cursorHook: values['cursor-hook'],
+      claudeHook: values['claude-hook'] || values.claude,
+      cursorHook: values['cursor-hook'] || values.cursor,
+      codex: values.codex,
+      antigravity: values.antigravity,
+      copilot: values.copilot,
       skill: values.skill,
-      mcp: values.mcp,
+      mcp: values.mcp || values.claude || values.cursor || values.copilot,
       gha: values.gha,
       all: values.all || !anyFlag,
     });
@@ -394,7 +535,12 @@ async function main(): Promise<void> {
     process.exit(EXIT_CODES.PASS);
   }
 
-  if (command === 'check' && values['cursor-hook']) {
+  if (command === 'check' && (values.hook || values['cursor-hook'])) {
+    const agent = (values['cursor-hook'] ? 'cursor' : values.agent) as HookAgent;
+    if (!['claude', 'cursor', 'codex', 'antigravity', 'copilot'].includes(agent)) {
+      console.error(`Invalid --agent "${agent}". Expected claude | cursor | codex | antigravity | copilot.`);
+      process.exit(EXIT_CODES.CONFIG_ERROR);
+    }
     let stdinJson = '';
     if (!process.stdin.isTTY) {
       try {
@@ -403,22 +549,15 @@ async function main(): Promise<void> {
         stdinJson = '';
       }
     }
-    const res = await runCursorStopHook({
+    const res = await runAgentStopHook({
       cwd,
+      agent,
       stdinJson,
       mutate: values.mutate,
       strict: values.strict,
     });
-    console.log(res.stdout);
-    process.exit(res.exitCode);
-  }
-
-  if (command === 'check' && values.hook) {
-    const res = await runClaudeStopHook({ cwd, mutate: values.mutate, strict: values.strict });
-    if (res.output) {
-      if (res.exitCode === EXIT_CODES.HOOK_BLOCK) console.error(res.output);
-      else console.log(res.output);
-    }
+    if (res.stderr) console.error(res.stderr);
+    if (res.stdout) console.log(res.stdout);
     process.exit(res.exitCode);
   }
 

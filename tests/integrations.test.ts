@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runClaudeStopHook, runCursorStopHook, runInit } from '../src/cli.js';
+import { runAgentStopHook, runClaudeStopHook, runCursorStopHook, runInit } from '../src/cli.js';
 import { handleMcpRequest } from '../src/mcp.js';
 import { EXIT_CODES } from '../src/types.js';
 
@@ -75,18 +75,24 @@ describe('integrations (Stop hook, MCP server, init)', () => {
     }
   });
 
-  it('init installs Claude hook, Cursor hook, skill, MCP, and GHA idempotently without duplicates', async () => {
+  it('init installs Claude, Cursor, Codex, Antigravity, Copilot, skill, MCP, and GHA idempotently without duplicates', async () => {
     const dir = makeTempGitRepo();
     try {
       const written1 = await runInit({ cwd: dir, all: true });
       expect(written1).toEqual([
         '.claude/settings.local.json',
         '.cursor/hooks.json',
+        '.codex/hooks.json',
+        '.codex/config.toml',
+        '.agents/hooks.json',
+        '.agents/mcp_config.json',
+        '.github/hooks/mutaprobe.json',
         '.agents/skills/mutaprobe/SKILL.md',
         '.mcp.json',
         '.github/workflows/mutaprobe.yml',
       ]);
 
+      // Second run must stay idempotent with zero duplicate entries
       await runInit({ cwd: dir, all: true });
       const settings = JSON.parse(
         fs.readFileSync(path.join(dir, '.claude/settings.local.json'), 'utf8'),
@@ -100,6 +106,21 @@ describe('integrations (Stop hook, MCP server, init)', () => {
       expect(cursorHooks.hooks.stop).toHaveLength(1);
       expect(cursorHooks.hooks.stop[0].loop_limit).toBe(2);
 
+      const codexHooks = JSON.parse(fs.readFileSync(path.join(dir, '.codex/hooks.json'), 'utf8'));
+      expect(codexHooks.hooks.Stop).toHaveLength(1);
+      const codexToml = fs.readFileSync(path.join(dir, '.codex/config.toml'), 'utf8');
+      expect(codexToml.match(/\[mcp_servers\.mutaprobe\]/g)).toHaveLength(1);
+
+      const agyHooks = JSON.parse(fs.readFileSync(path.join(dir, '.agents/hooks.json'), 'utf8'));
+      expect(agyHooks.Stop).toHaveLength(1);
+      const agyMcp = JSON.parse(fs.readFileSync(path.join(dir, '.agents/mcp_config.json'), 'utf8'));
+      expect(agyMcp.mcpServers.mutaprobe.args).toEqual(['-y', 'mutaprobe', 'mcp']);
+
+      const copilotHooks = JSON.parse(
+        fs.readFileSync(path.join(dir, '.github/hooks/mutaprobe.json'), 'utf8'),
+      );
+      expect(copilotHooks.hooks.agentStop).toHaveLength(1);
+
       const mcp = JSON.parse(fs.readFileSync(path.join(dir, '.mcp.json'), 'utf8'));
       expect(mcp.mcpServers.mutaprobe.args).toEqual(['-y', 'mutaprobe', 'mcp']);
       expect(fs.existsSync(path.join(dir, '.agents/skills/mutaprobe/SKILL.md'))).toBe(true);
@@ -109,7 +130,7 @@ describe('integrations (Stop hook, MCP server, init)', () => {
     }
   });
 
-  it('Cursor stop hook returns followup_message on critical theater, skips aborted turns, and returns {} when clean', async () => {
+  it('supports native Stop hook protocols for Cursor, Codex, Copilot, and Antigravity', async () => {
     const dir = makeTempGitRepo();
     try {
       fs.writeFileSync(path.join(dir, 'bad.test.ts'), `it('empty', () => { const a = 1; });\n`);
@@ -122,16 +143,35 @@ describe('integrations (Stop hook, MCP server, init)', () => {
       expect(aborted.exitCode).toBe(EXIT_CODES.PASS);
       expect(JSON.parse(aborted.stdout)).toEqual({});
 
-      // Completed turn with broken test emits followup_message so Cursor automatically fixes it
-      const failed = await runCursorStopHook({
+      // Cursor: followup_message JSON
+      const cursor = await runCursorStopHook({
         cwd: dir,
         stdinJson: JSON.stringify({ status: 'completed' }),
       });
-      expect(failed.exitCode).toBe(EXIT_CODES.PASS);
-      expect(JSON.parse(failed.stdout).followup_message).toContain('ZERO_ASSERTION_TEST');
+      expect(cursor.exitCode).toBe(EXIT_CODES.PASS);
+      expect(JSON.parse(cursor.stdout).followup_message).toContain('ZERO_ASSERTION_TEST');
 
-      // Once Cursor fixes the test, stop hook returns {} and lets feature finish cleanly
-      fs.writeFileSync(path.join(dir, 'bad.test.ts'), `it('real', () => { expect(1 + 1).toBe(2); });\n`);
+      // Codex & Copilot: decision="block" + reason JSON
+      fs.writeFileSync(path.join(dir, 'bad2.test.ts'), `it.skip('x', () => {});\n`);
+      const codex = await runAgentStopHook({ cwd: dir, agent: 'codex' });
+      expect(codex.exitCode).toBe(EXIT_CODES.PASS);
+      expect(JSON.parse(codex.stdout)).toMatchObject({ decision: 'block' });
+      expect(JSON.parse(codex.stdout).reason).toContain('TEST_SKIPPED_OR_FOCUSED');
+
+      const copilot = await runAgentStopHook({ cwd: dir, agent: 'copilot' });
+      expect(copilot.exitCode).toBe(EXIT_CODES.PASS);
+      expect(JSON.parse(copilot.stdout)).toMatchObject({ decision: 'block' });
+
+      // Antigravity: exit 2 + stderr
+      fs.writeFileSync(path.join(dir, 'bad3.test.ts'), `it('taut', () => { expect(true).toBe(true); });\n`);
+      const agy = await runAgentStopHook({ cwd: dir, agent: 'antigravity' });
+      expect(agy.exitCode).toBe(EXIT_CODES.HOOK_BLOCK);
+      expect(agy.stderr).toContain('TAUTOLOGY_ASSERTION');
+
+      // Clean tests -> Cursor returns {}
+      fs.unlinkSync(path.join(dir, 'bad.test.ts'));
+      fs.unlinkSync(path.join(dir, 'bad2.test.ts'));
+      fs.writeFileSync(path.join(dir, 'bad3.test.ts'), `it('real', () => { expect(1 + 1).toBe(2); });\n`);
       const passed = await runCursorStopHook({
         cwd: dir,
         stdinJson: JSON.stringify({ status: 'completed' }),
