@@ -105,6 +105,19 @@ function loadBundledSkill(): string {
   return `---\nname: mutaprobe\ndescription: Verify newly written tests kill semantic mutants and have zero coverage theater before finishing a task or opening a PR.\n---\n\nRun \`npx mutaprobe check\` before claiming a task is complete.\n`;
 }
 
+function readJsonObject(filePath: string, fallback: Record<string, any> = {}): Record<string, any> {
+  if (!fs.existsSync(filePath)) return { ...fallback };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, any>;
+    }
+  } catch {
+    // ignore corrupt JSON
+  }
+  return { ...fallback };
+}
+
 export async function runInit(options: InitOptions): Promise<string[]> {
   const { cwd, all } = options;
   const written: string[] = [];
@@ -112,15 +125,8 @@ export async function runInit(options: InitOptions): Promise<string[]> {
   if (all || options.claudeHook) {
     const settingsPath = path.join(cwd, '.claude', 'settings.local.json');
     fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-    let settings: Record<string, any> = {};
-    if (fs.existsSync(settingsPath)) {
-      try {
-        settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, any>;
-      } catch {
-        settings = {};
-      }
-    }
-    settings.hooks = settings.hooks ?? {};
+    const settings = readJsonObject(settingsPath);
+    settings.hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {};
     const stopHooks: any[] = Array.isArray(settings.hooks.Stop) ? settings.hooks.Stop : [];
     const exists = stopHooks.some(
       (e) => Array.isArray(e?.hooks) && e.hooks.some((h: any) => typeof h?.command === 'string' && h.command.includes('mutaprobe')),
@@ -136,16 +142,9 @@ export async function runInit(options: InitOptions): Promise<string[]> {
   if (all || options.cursorHook) {
     const cursorHooksPath = path.join(cwd, '.cursor', 'hooks.json');
     fs.mkdirSync(path.dirname(cursorHooksPath), { recursive: true });
-    let cfg: Record<string, any> = { version: 1, hooks: {} };
-    if (fs.existsSync(cursorHooksPath)) {
-      try {
-        cfg = JSON.parse(fs.readFileSync(cursorHooksPath, 'utf8')) as Record<string, any>;
-      } catch {
-        cfg = { version: 1, hooks: {} };
-      }
-    }
+    const cfg = readJsonObject(cursorHooksPath, { version: 1, hooks: {} });
     cfg.version = cfg.version ?? 1;
-    cfg.hooks = cfg.hooks ?? {};
+    cfg.hooks = cfg.hooks && typeof cfg.hooks === 'object' ? cfg.hooks : {};
     const stopHooks: any[] = Array.isArray(cfg.hooks.stop) ? cfg.hooks.stop : [];
     const exists = stopHooks.some(
       (e) => typeof e?.command === 'string' && e.command.includes('mutaprobe'),
@@ -161,15 +160,8 @@ export async function runInit(options: InitOptions): Promise<string[]> {
   if (all || options.codex) {
     const codexHooksPath = path.join(cwd, '.codex', 'hooks.json');
     fs.mkdirSync(path.dirname(codexHooksPath), { recursive: true });
-    let cfg: Record<string, any> = { hooks: {} };
-    if (fs.existsSync(codexHooksPath)) {
-      try {
-        cfg = JSON.parse(fs.readFileSync(codexHooksPath, 'utf8')) as Record<string, any>;
-      } catch {
-        cfg = { hooks: {} };
-      }
-    }
-    cfg.hooks = cfg.hooks ?? {};
+    const cfg = readJsonObject(codexHooksPath, { hooks: {} });
+    cfg.hooks = cfg.hooks && typeof cfg.hooks === 'object' ? cfg.hooks : {};
     const stopHooks: any[] = Array.isArray(cfg.hooks.Stop) ? cfg.hooks.Stop : [];
     const exists = stopHooks.some(
       (e) =>
@@ -195,14 +187,7 @@ export async function runInit(options: InitOptions): Promise<string[]> {
   if (all || options.antigravity) {
     const agyHooksPath = path.join(cwd, '.agents', 'hooks.json');
     fs.mkdirSync(path.dirname(agyHooksPath), { recursive: true });
-    let cfg: Record<string, any> = {};
-    if (fs.existsSync(agyHooksPath)) {
-      try {
-        cfg = JSON.parse(fs.readFileSync(agyHooksPath, 'utf8')) as Record<string, any>;
-      } catch {
-        cfg = {};
-      }
-    }
+    const cfg = readJsonObject(agyHooksPath);
     const stopHooks: any[] = Array.isArray(cfg.Stop) ? cfg.Stop : [];
     const exists = stopHooks.some(
       (e) => typeof e?.command === 'string' && e.command.includes('mutaprobe'),
@@ -215,15 +200,8 @@ export async function runInit(options: InitOptions): Promise<string[]> {
     written.push('.agents/hooks.json');
 
     const agyMcpPath = path.join(cwd, '.agents', 'mcp_config.json');
-    let mcpCfg: Record<string, any> = {};
-    if (fs.existsSync(agyMcpPath)) {
-      try {
-        mcpCfg = JSON.parse(fs.readFileSync(agyMcpPath, 'utf8')) as Record<string, any>;
-      } catch {
-        mcpCfg = {};
-      }
-    }
-    mcpCfg.mcpServers = mcpCfg.mcpServers ?? {};
+    const mcpCfg = readJsonObject(agyMcpPath);
+    mcpCfg.mcpServers = mcpCfg.mcpServers && typeof mcpCfg.mcpServers === 'object' ? mcpCfg.mcpServers : {};
     mcpCfg.mcpServers.mutaprobe = { command: 'npx', args: ['-y', 'mutaprobe', 'mcp'] };
     fs.writeFileSync(agyMcpPath, `${JSON.stringify(mcpCfg, null, 2)}\n`);
     written.push('.agents/mcp_config.json');
@@ -258,15 +236,8 @@ export async function runInit(options: InitOptions): Promise<string[]> {
 
   if (all || options.mcp) {
     const mcpPath = path.join(cwd, '.mcp.json');
-    let config: Record<string, any> = {};
-    if (fs.existsSync(mcpPath)) {
-      try {
-        config = JSON.parse(fs.readFileSync(mcpPath, 'utf8')) as Record<string, any>;
-      } catch {
-        config = {};
-      }
-    }
-    config.mcpServers = config.mcpServers ?? {};
+    const config = readJsonObject(mcpPath);
+    config.mcpServers = config.mcpServers && typeof config.mcpServers === 'object' ? config.mcpServers : {};
     config.mcpServers.mutaprobe = { command: 'npx', args: ['-y', 'mutaprobe', 'mcp'] };
     fs.writeFileSync(mcpPath, `${JSON.stringify(config, null, 2)}\n`);
     written.push('.mcp.json');
@@ -583,6 +554,10 @@ async function main(): Promise<void> {
       : values.ci
         ? 0
         : 30;
+    if (!Number.isInteger(maxMutants) || maxMutants < 0) {
+      console.error(`Invalid --max-mutants "${values['max-mutants']}". Expected a non-negative integer.`);
+      process.exit(EXIT_CODES.CONFIG_ERROR);
+    }
 
     const report =
       command === 'audit'

@@ -74,9 +74,12 @@ function parseExpectChain(sf: ts.SourceFile, call: ts.CallExpression): ExpectCal
 
   if (
     ts.isCallExpression(curr) &&
-    ts.isIdentifier(curr.expression) &&
-    curr.expression.text === 'expect' &&
-    curr.arguments.length >= 1
+    curr.arguments.length >= 1 &&
+    ((ts.isIdentifier(curr.expression) && curr.expression.text === 'expect') ||
+      (ts.isPropertyAccessExpression(curr.expression) &&
+        ts.isIdentifier(curr.expression.expression) &&
+        curr.expression.expression.text === 'expect' &&
+        curr.expression.name.text === 'soft'))
   ) {
     return {
       line: getLine(sf, call.getStart(sf)),
@@ -107,7 +110,12 @@ export function auditTestFile(file: {
       const spec = stmt.moduleSpecifier.text;
       if (spec.startsWith('.')) {
         importedRelativeStems.add(normalizeModuleStem(spec));
-      } else if (/^(node:)?assert(\/strict)?$/.test(spec) || spec === 'uvu/assert') {
+      } else if (
+        /^(node:)?assert(\/strict)?$/.test(spec) ||
+        spec === 'uvu/assert' ||
+        spec === 'chai' ||
+        spec === 'power-assert'
+      ) {
         const bindings = stmt.importClause?.namedBindings;
         if (bindings && ts.isNamedImports(bindings)) {
           for (const el of bindings.elements) {
@@ -167,10 +175,43 @@ export function auditTestFile(file: {
     }
   }
 
+const CONTEXT_ASSERT_METHODS = new Set([
+  'is',
+  'not',
+  'true',
+  'false',
+  'truthy',
+  'falsy',
+  'deepEqual',
+  'notDeepEqual',
+  'equal',
+  'notEqual',
+  'strictEqual',
+  'same',
+  'notSame',
+  'ok',
+  'notOk',
+  'throws',
+  'throwsAsync',
+  'notThrows',
+  'notThrowsAsync',
+  'regex',
+  'notRegex',
+  'like',
+  'pass',
+  'fail',
+  'snapshot',
+  'assert',
+]);
+
   function inspectTestCallback(cb: ts.ArrowFunction | ts.FunctionExpression, testLine: number): void {
     let assertCount = 0;
     let hasHelperAssert = false;
     const expectCalls: ExpectCallInfo[] = [];
+    const ctxParamName =
+      cb.parameters.length > 0 && ts.isIdentifier(cb.parameters[0].name)
+        ? cb.parameters[0].name.text
+        : null;
 
     function walkBody(node: ts.Node): void {
       if (ts.isCatchClause(node)) {
@@ -208,6 +249,7 @@ export function auditTestFile(file: {
             TAUTOLOGY_MATCHERS.has(expectInfo.matcherName) &&
             expectInfo.matcherArgText !== undefined &&
             expectInfo.subjectText === expectInfo.matcherArgText &&
+            !expectInfo.subjectText.includes('(') &&
             addedLines.has(expectInfo.line)
           ) {
             findings.push({
@@ -236,7 +278,17 @@ export function auditTestFile(file: {
             hasHelperAssert = true;
           }
         } else if (ts.isPropertyAccessExpression(expr)) {
+          const isCtxAssert =
+            ctxParamName !== null &&
+            ((ts.isIdentifier(expr.expression) &&
+              expr.expression.text === ctxParamName &&
+              CONTEXT_ASSERT_METHODS.has(expr.name.text)) ||
+              (ts.isPropertyAccessExpression(expr.expression) &&
+                ts.isIdentifier(expr.expression.expression) &&
+                expr.expression.expression.text === ctxParamName &&
+                expr.expression.name.text === 'assert'));
           if (
+            isCtxAssert ||
             (ts.isIdentifier(expr.expression) &&
               (expr.expression.text === 'assert' || importedAssertNames.has(expr.expression.text))) ||
             expr.name.text === 'should'

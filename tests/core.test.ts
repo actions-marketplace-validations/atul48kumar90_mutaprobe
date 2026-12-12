@@ -199,6 +199,20 @@ describe('theater-auditor', () => {
         removedLines: [],
       }),
     ).toEqual([]);
+
+    const avaAndSoft = [
+      `test('ava style', (t) => { t.is(1 + 1, 2); });`,
+      `test('node:test t.assert', (t) => { t.assert.strictEqual(2, 2); });`,
+      `it('vitest expect.soft', () => { expect.soft(1 + 1).toBe(2); });`,
+    ].join('\n');
+    expect(
+      auditTestFile({
+        relPath: 'tests/multi.test.ts',
+        content: avaAndSoft,
+        addedLines: allLines(avaAndSoft),
+        removedLines: [],
+      }),
+    ).toEqual([]);
   });
 
   it('flags ASSERTION_REMOVED_IN_DIFF when net assertions drop', () => {

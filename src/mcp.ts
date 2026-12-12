@@ -147,7 +147,7 @@ export function startMcpServer(cwd: string): void {
     buffer = Buffer.concat([buffer, chunk]);
     while (buffer.length > 0) {
       const text = buffer.toString('utf8');
-      if (text.startsWith('Content-Length:')) {
+      if (/^content-length:/i.test(text)) {
         useContentLength = true;
         const headerEnd = buffer.indexOf('\r\n\r\n');
         if (headerEnd === -1) return;

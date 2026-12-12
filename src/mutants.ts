@@ -512,6 +512,10 @@ export function emitSchemataForFile(
   mutants: MutantSite[],
 ): SchemataFileResult {
   const s = new MagicString(content);
+  if (mutants.length === 0) {
+    const map = s.generateMap({ source: relPath, file: relPath, includeContent: true, hires: true });
+    return { absPath, relPath, code: content, map: map.toString(), mutantIds: [] };
+  }
   const isTs = TS_EXTS.has(path.extname(absPath).toLowerCase());
   const gRef = isTs ? '(globalThis as any)' : 'globalThis';
 
@@ -537,9 +541,10 @@ export function emitSchemataForFile(
     const hitCalls = group.mutants.map((m) => `__MP_H__(${m.id})`).join(',');
 
     if (group.kind === 'stmt') {
+      // Wrap in outer `{ ... }` block so a braceless `if (a) throw e; else b();` never suffers a dangling-else capture
       const checks = group.mutants.map((m) => `${gRef}.__MP_M__!==${m.id}`).join('&&');
-      s.appendLeft(group.start, `if((${hitCalls},${checks})){`);
-      s.prependRight(group.end, `}`);
+      s.appendLeft(group.start, `{if((${hitCalls},${checks})){`);
+      s.prependRight(group.end, `}}`);
     } else {
       const branches = group.mutants
         .map((m) => `${gRef}.__MP_M__===${m.id}?(${m.mutatedText}):`)

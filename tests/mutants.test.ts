@@ -292,4 +292,29 @@ describe('mutant-planner & schemata-emitter', () => {
     expect(authMutants.length).toBeGreaterThan(0);
     expect(authMutants.every((m) => m.tier === 'CRITICAL')).toBe(true);
   });
+
+  it('preserves baseline behavior on braceless if-else throw without dangling-else capture', () => {
+    const code = [
+      `export function check(bad: boolean): string {`,
+      `  if (bad)`,
+      `    throw new Error('bad');`,
+      `  else`,
+      `    return 'good';`,
+      `}`,
+    ].join('\n');
+
+    const mutants = planMutantsForFile({
+      absPath: '/repo/src/dangling.ts',
+      relPath: 'src/dangling.ts',
+      content: code,
+      addedLines: allLines(code),
+    });
+    const emitted = emitSchemataForFile('/repo/src/dangling.ts', 'src/dangling.ts', code, mutants);
+    const mod = evalTranspiledModule(emitted.code);
+
+    (globalThis as any).__MP_M__ = 0;
+    expect(mod.check(false)).toBe('good');
+    expect(() => mod.check(true)).toThrow('bad');
+    delete (globalThis as any).__MP_M__;
+  });
 });
