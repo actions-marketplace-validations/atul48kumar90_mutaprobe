@@ -1,0 +1,51 @@
+{
+  "name": "mutaprobe",
+  "version": "0.1.0",
+  "description": "Sub-second diff-scoped Mutant Schemata & AI test-theater detector for Vitest and TS/JS coding agents",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "mutaprobe": "./dist/integrations/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "skills",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/integrations/cli.js",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "bench": "tsx scripts/bench.ts"
+  },
+  "dependencies": {
+    "magic-string": "^0.30.17",
+    "typescript": "^5.8.2"
+  },
+  "peerDependencies": {
+    "vitest": ">=2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "vitest": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.3",
+    "vitest": "^3.1.1"
+  }
+}

@@ -1,0 +1,169 @@
+export type Severity = 'CRITICAL' | 'HIGH';
+
+export type DiffMode = 'working' | 'staged' | 'range' | 'files';
+
+export interface FileDiffSpan {
+  absPath: string;
+  relPath: string;
+  isTest: boolean;
+  addedLines: Set<number>;
+  removedLines: string[];
+}
+
+export interface DiffSlice {
+  mode: DiffMode;
+  baseRef?: string;
+  sourceFiles: FileDiffSpan[];
+  testFiles: FileDiffSpan[];
+}
+
+export type TheaterRuleId =
+  | 'SELF_MOCKING_TARGET'
+  | 'ZERO_ASSERTION_TEST'
+  | 'ASSERTION_REMOVED_IN_DIFF'
+  | 'TEST_SKIPPED_OR_FOCUSED'
+  | 'TAUTOLOGY_ASSERTION'
+  | 'WEAK_ASSERTION_ONLY';
+
+export interface TheaterFinding {
+  ruleId: TheaterRuleId;
+  tier: Severity;
+  file: string;
+  line: number;
+  message: string;
+  snippet?: string;
+}
+
+export type MutantOperatorId =
+  | 'GUARD_FORCE_TRUE'
+  | 'GUARD_FORCE_FALSE'
+  | 'EARLY_RETURN_DROP'
+  | 'THROW_DROP'
+  | 'AWAIT_DROP'
+  | 'CATCH_SWALLOW'
+  | 'BOUNDARY_SHIFT'
+  | 'EQUALITY_FLIP'
+  | 'LOGICAL_OR_RETURN_FLIP';
+
+export type MutantKind = 'expr' | 'stmt';
+
+export interface MutantSite {
+  id: number;
+  operatorId: MutantOperatorId;
+  tier: Severity;
+  kind: MutantKind;
+  absPath: string;
+  relPath: string;
+  line: number;
+  column: number;
+  start: number;
+  end: number;
+  originalText: string;
+  mutatedText: string;
+  isTopLevel: boolean;
+  fixHint: string;
+}
+
+export interface SchemataFileResult {
+  absPath: string;
+  relPath: string;
+  code: string;
+  map: string;
+  mutantIds: number[];
+}
+
+export interface SchemataPlan {
+  mutants: MutantSite[];
+  filesByAbsPath: Map<string, SchemataFileResult>;
+}
+
+export interface TestRef {
+  file: string;
+  name: string;
+}
+
+export type MutantStatus =
+  | 'KILLED'
+  | 'KILLED_TIMEOUT'
+  | 'SURVIVED'
+  | 'NO_COVERAGE'
+  | 'INCONCLUSIVE';
+
+export interface MutantOutcome {
+  mutant: MutantSite;
+  status: MutantStatus;
+  killedBy?: TestRef;
+  coveringTests: TestRef[];
+  durationMs: number;
+}
+
+export interface BaselineResult {
+  ok: boolean;
+  durationMs: number;
+  hitMap: Map<number, TestRef[]>;
+  testDurationsMs: Map<string, number>;
+  errorMessage?: string;
+}
+
+export type CheckVerdict =
+  | 'PASS'
+  | 'FAIL'
+  | 'NO_EXECUTABLE_CHANGES'
+  | 'BASELINE_FAILED'
+  | 'CONFIG_ERROR';
+
+export const EXIT_CODES = {
+  PASS: 0,
+  FAIL: 1,
+  HOOK_BLOCK: 2,
+  BASELINE_FAILED: 3,
+  CONFIG_ERROR: 4,
+} as const;
+
+export type ExitCode = (typeof EXIT_CODES)[keyof typeof EXIT_CODES];
+
+export interface CheckOptions {
+  cwd: string;
+  mode?: DiffMode;
+  baseRef?: string;
+  files?: string[];
+  maxMutants?: number;
+  strict?: boolean;
+  hookMode?: boolean;
+  auditOnly?: boolean;
+}
+
+export interface CheckReport {
+  verdict: CheckVerdict;
+  exitCode: ExitCode;
+  truthScore: number;
+  mode: DiffMode;
+  baseRef?: string;
+  filesScanned: number;
+  mutantsGenerated: number;
+  mutantsTested: number;
+  elapsedMs: number;
+  theaterFindings: TheaterFinding[];
+  outcomes: MutantOutcome[];
+  summary: {
+    killed: number;
+    timeout: number;
+    survived: number;
+    noCoverage: number;
+    inconclusive: number;
+    criticalBlocking: number;
+  };
+  errorMessage?: string;
+}
+
+export function computeTruthScore(input: {
+  total: number;
+  killed: number;
+  timeout: number;
+  theaterFindings: number;
+}): number {
+  if (input.total === 0) {
+    return input.theaterFindings === 0 ? 100 : 0;
+  }
+  return Math.floor((100 * (input.killed + input.timeout)) / input.total);
+}
