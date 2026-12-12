@@ -287,6 +287,25 @@ describe('mutant-planner & schemata-emitter', () => {
     // 5. `// mutaprobe-ignore-next-line` skips line 19 completely
     expect(mutants.filter((m) => m.line === 19)).toHaveLength(0);
 
+    // 5b. `// mutaprobe-ignore-next-line` above a multi-line `if (...) { return ...; }` also skips its early return
+    const multiLineIgnored = [
+      `export function dryRun(id: string) {`,
+      `  // mutaprobe-ignore-next-line`,
+      `  if (id === 'dry-run') {`,
+      `    return null;`,
+      `  }`,
+      `  return id;`,
+      `}`,
+    ].join('\n');
+    expect(
+      planMutantsForFile({
+        absPath: '/repo/src/dry.ts',
+        relPath: 'src/dry.ts',
+        content: multiLineIgnored,
+        addedLines: allLines(multiLineIgnored),
+      }),
+    ).toEqual([]);
+
     // 6. Real auth guard MUST remain CRITICAL!
     const authMutants = mutants.filter((m) => m.line === 23);
     expect(authMutants.length).toBeGreaterThan(0);

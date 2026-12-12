@@ -6,11 +6,93 @@ import type { DiffMode, DiffSlice, FileDiffSpan } from './types.js';
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 const IGNORED_SEGMENTS = new Set(['node_modules', 'dist', 'build', 'coverage', '.git']);
 const TEST_FILE_PATTERN =
-  /(^|\/)(__tests__|tests?)\/.*\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$|\.(test|spec)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+  /(^|\/)(__tests__|tests?)\/.*\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$|\.(test|spec|e2e|integration)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+
+const globCache = new Map<string, RegExp>();
 
 export function normalizePosix(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+const MAX_IGNORE_PATTERNS = 200;
+const MAX_PATTERN_LEN = 256;
+const MAX_GLOB_CACHE = 1000;
+
+export function loadIgnorePatterns(cwd: string, extra: string[] = []): string[] {
+  const patterns: string[] = [];
+  const ignorePath = path.join(cwd, '.mutaprobeignore');
+  if (fs.existsSync(ignorePath)) {
+    try {
+      for (const line of fs.readFileSync(ignorePath, 'utf8').split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed && !trimmed.startsWith('#') && trimmed.length <= MAX_PATTERN_LEN) {
+          patterns.push(trimmed);
+          if (patterns.length >= MAX_IGNORE_PATTERNS) break;
+        }
+      }
+    } catch {
+      // ignore unreadable .mutaprobeignore
+    }
+  }
+  for (const p of extra) {
+    const trimmed = p.trim();
+    if (trimmed && trimmed.length <= MAX_PATTERN_LEN) patterns.push(trimmed);
+  }
+  return patterns;
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const clean = normalizePosix(pattern)
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+    .replace(/\*{3,}/g, '**')
+    .replace(/(?:\*\*\/){2,}/g, '**/');
+  const cached = globCache.get(clean);
+  if (cached) return cached;
+
+  let regex = '^';
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === '*') {
+      if (clean[i + 1] === '*') {
+        if (clean[i + 2] === '/') {
+          regex += '(?:.*/)?';
+          i += 2;
+        } else {
+          regex += '.*';
+          i += 1;
+        }
+      } else {
+        regex += '[^/]*';
+      }
+    } else if (ch === '?') {
+      regex += '[^/]';
+    } else if ('.+^${}()|[]\\'.includes(ch)) {
+      regex += `\\${ch}`;
+    } else {
+      regex += ch;
+    }
+  }
+  regex += '(?:/.*)?$';
+  const compiled = new RegExp(regex);
+  if (globCache.size >= MAX_GLOB_CACHE) globCache.clear();
+  globCache.set(clean, compiled);
+  return compiled;
+}
+
+export function isIgnoredPath(relPath: string, patterns: string[]): boolean {
+  if (patterns.length === 0) return false;
+  const normalized = normalizePosix(relPath).replace(/^\/+/, '');
+  for (const pat of patterns) {
+    const clean = normalizePosix(pat).replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!clean) continue;
+    if (!clean.includes('/') && !clean.includes('*') && !clean.includes('?')) {
+      if (normalized === clean || normalized.split('/').includes(clean)) return true;
+    }
+    if (globToRegExp(clean).test(normalized)) return true;
+  }
+  return false;
 }
 
 export function isSupportedCodeFile(relPath: string): boolean {
@@ -18,10 +100,7 @@ export function isSupportedCodeFile(relPath: string): boolean {
   if (normalized.endsWith('.d.ts') || normalized.endsWith('.d.mts') || normalized.endsWith('.d.cts')) {
     return false;
   }
-  const segments = normalized.split('/');
-  if (segments.some((seg) => IGNORED_SEGMENTS.has(seg))) {
-    return false;
-  }
+  if (normalized.split('/').some((seg) => IGNORED_SEGMENTS.has(seg))) return false;
   return CODE_EXTENSIONS.has(path.extname(normalized));
 }
 
@@ -29,11 +108,32 @@ export function isTestFile(relPath: string): boolean {
   return TEST_FILE_PATTERN.test(normalizePosix(relPath));
 }
 
+function splitAndSort(
+  byPath: Map<string, FileDiffSpan>,
+  mode: DiffMode,
+  baseRef?: string,
+  ignorePatterns: string[] = [],
+): DiffSlice {
+  const sourceFiles: FileDiffSpan[] = [];
+  const testFiles: FileDiffSpan[] = [];
+
+  for (const relPath of [...byPath.keys()].sort()) {
+    if (isIgnoredPath(relPath, ignorePatterns)) continue;
+    const span = byPath.get(relPath)!;
+    if (span.addedLines.size === 0 && span.removedLines.length === 0) continue;
+    if (span.isTest) testFiles.push(span);
+    else sourceFiles.push(span);
+  }
+
+  return { mode, baseRef, sourceFiles, testFiles };
+}
+
 export function parseUnifiedDiff(
   rawDiff: string,
   cwd: string,
   mode: DiffMode,
   baseRef?: string,
+  ignorePatterns: string[] = [],
 ): DiffSlice {
   const byPath = new Map<string, FileDiffSpan>();
   let current: FileDiffSpan | null = null;
@@ -86,25 +186,7 @@ export function parseUnifiedDiff(
     }
   }
 
-  return splitAndSort(byPath, mode, baseRef);
-}
-
-function splitAndSort(
-  byPath: Map<string, FileDiffSpan>,
-  mode: DiffMode,
-  baseRef?: string,
-): DiffSlice {
-  const sourceFiles: FileDiffSpan[] = [];
-  const testFiles: FileDiffSpan[] = [];
-
-  for (const relPath of [...byPath.keys()].sort()) {
-    const span = byPath.get(relPath)!;
-    if (span.addedLines.size === 0 && span.removedLines.length === 0) continue;
-    if (span.isTest) testFiles.push(span);
-    else sourceFiles.push(span);
-  }
-
-  return { mode, baseRef, sourceFiles, testFiles };
+  return splitAndSort(byPath, mode, baseRef, ignorePatterns);
 }
 
 function addFullFileSpan(byPath: Map<string, FileDiffSpan>, cwd: string, relPath: string): void {
@@ -149,8 +231,10 @@ export async function sliceGitDiff(options: {
   mode: DiffMode;
   baseRef?: string;
   files?: string[];
+  ignore?: string[];
 }): Promise<DiffSlice> {
   const { cwd, mode, baseRef, files } = options;
+  const ignorePatterns = loadIgnorePatterns(cwd, options.ignore);
 
   if (mode === 'files' && files && files.length > 0) {
     const byPath = new Map<string, FileDiffSpan>();
@@ -158,13 +242,12 @@ export async function sliceGitDiff(options: {
       const relPath = path.isAbsolute(file) ? path.relative(cwd, file) : file;
       addFullFileSpan(byPath, cwd, relPath);
     }
-    return splitAndSort(byPath, mode, baseRef);
+    return splitAndSort(byPath, mode, baseRef, ignorePatterns);
   }
 
-  let rawDiff = '';
   if (mode === 'staged') {
-    rawDiff = runGit(cwd, ['diff', '--cached', '-U0', '--no-color', '--diff-filter=AM']);
-    return parseUnifiedDiff(rawDiff, cwd, mode, baseRef);
+    const rawDiff = runGit(cwd, ['diff', '--cached', '-U0', '--no-color', '--diff-filter=AM']);
+    return parseUnifiedDiff(rawDiff, cwd, mode, baseRef, ignorePatterns);
   }
 
   if (mode === 'range') {
@@ -172,17 +255,15 @@ export async function sliceGitDiff(options: {
     if (!ref || ref.startsWith('-') || /[\0\r\n]/.test(ref)) {
       throw new Error(`Invalid git base ref "${ref}".`);
     }
-    rawDiff = runGit(cwd, ['diff', '-U0', '--no-color', '--diff-filter=AM', `${ref}...HEAD`, '--']);
-    return parseUnifiedDiff(rawDiff, cwd, mode, ref);
+    const rawDiff = runGit(cwd, ['diff', '-U0', '--no-color', '--diff-filter=AM', `${ref}...HEAD`, '--']);
+    return parseUnifiedDiff(rawDiff, cwd, mode, ref, ignorePatterns);
   }
 
-  if (hasHeadCommit(cwd)) {
-    rawDiff = runGit(cwd, ['diff', 'HEAD', '-U0', '--no-color', '--diff-filter=AM']);
-  } else {
-    rawDiff = runGit(cwd, ['diff', '--cached', '-U0', '--no-color', '--diff-filter=AM']);
-  }
+  const rawDiff = hasHeadCommit(cwd)
+    ? runGit(cwd, ['diff', 'HEAD', '-U0', '--no-color', '--diff-filter=AM'])
+    : runGit(cwd, ['diff', '--cached', '-U0', '--no-color', '--diff-filter=AM']);
 
-  const parsed = parseUnifiedDiff(rawDiff, cwd, mode, baseRef);
+  const parsed = parseUnifiedDiff(rawDiff, cwd, mode, baseRef, ignorePatterns);
   const byPath = new Map<string, FileDiffSpan>();
   for (const s of [...parsed.sourceFiles, ...parsed.testFiles]) {
     byPath.set(s.relPath, s);
@@ -194,10 +275,11 @@ export async function sliceGitDiff(options: {
     .filter(Boolean);
 
   for (const relPath of untracked) {
-    if (!byPath.has(normalizePosix(relPath))) {
-      addFullFileSpan(byPath, cwd, relPath);
+    const norm = normalizePosix(relPath);
+    if (!byPath.has(norm) && !isIgnoredPath(norm, ignorePatterns)) {
+      addFullFileSpan(byPath, cwd, norm);
     }
   }
 
-  return splitAndSort(byPath, mode, baseRef);
+  return splitAndSort(byPath, mode, baseRef, ignorePatterns);
 }

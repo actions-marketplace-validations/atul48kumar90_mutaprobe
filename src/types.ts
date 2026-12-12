@@ -130,10 +130,13 @@ export interface CheckOptions {
   mode?: DiffMode;
   baseRef?: string;
   files?: string[];
+  ignore?: string[];
+  runner?: 'auto' | 'vitest' | 'node' | 'bun' | 'jest';
   maxMutants?: number;
   strict?: boolean;
   hookMode?: boolean;
   auditOnly?: boolean;
+  preSliced?: DiffSlice;
 }
 
 export interface CheckReport {

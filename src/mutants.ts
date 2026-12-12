@@ -154,7 +154,7 @@ export function planMutantsForFile(file: {
   const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
   const contentLines = content.split(/\r?\n/);
   const sites: MutantSite[] = [];
-  let nextId = 1;
+  const ignoredNodes = new Set<ts.Node>();
 
   function addSite(input: {
     node: ts.Node;
@@ -177,7 +177,7 @@ export function planMutantsForFile(file: {
     if (!originalText.trim() || originalText === input.mutatedText) return;
 
     sites.push({
-      id: nextId++,
+      id: 0,
       operatorId: input.operatorId,
       tier: input.tier,
       kind: input.kind,
@@ -195,7 +195,7 @@ export function planMutantsForFile(file: {
   }
 
   function visit(node: ts.Node, functionDepth: number): void {
-    if (isPrunedNode(node)) return;
+    if (isPrunedNode(node) || ignoredNodes.has(node)) return;
 
     const isTopLevel = functionDepth === 0;
     const nextDepth = isFunctionLike(node) ? functionDepth + 1 : functionDepth;
@@ -204,6 +204,7 @@ export function planMutantsForFile(file: {
       const cond = node.expression;
       const condText = compactPreview(cond.getText(sf));
       const ifLine = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      const ifIgnored = isIgnoredByDirective(contentLines, ifLine);
       const envGuard = isEnvFeatureGuard(cond.getText(sf));
       const fastPathAnnotated = hasFastPathComment(contentLines, ifLine);
 
@@ -220,51 +221,55 @@ export function planMutantsForFile(file: {
         }
       }
 
-      const eqFastPath =
-        isComparatorIdentityFastPath(cond, soleExitStmt) ||
-        isCacheLookupFastPath(sf, cond, soleExitStmt);
-      const guardTier: Severity = envGuard || fastPathAnnotated ? 'HIGH' : 'CRITICAL';
-      const envNote = envGuard ? ' (runtime/env feature guard)' : '';
+      if (ifIgnored) {
+        if (soleExitStmt) ignoredNodes.add(soleExitStmt);
+      } else {
+        const eqFastPath =
+          isComparatorIdentityFastPath(cond, soleExitStmt) ||
+          isCacheLookupFastPath(sf, cond, soleExitStmt);
+        const guardTier: Severity = envGuard || fastPathAnnotated ? 'HIGH' : 'CRITICAL';
+        const envNote = envGuard ? ' (runtime/env feature guard)' : '';
 
-      if (cond.kind !== ts.SyntaxKind.TrueKeyword && cond.kind !== ts.SyntaxKind.FalseKeyword) {
-        // Skip forcing cache-lookup / comparator-identity fast paths to false (equivalent perf-only mutant),
-        // while keeping GUARD_FORCE_TRUE so returning bogus cached/0 values is still caught!
-        addSite({
-          node: cond,
-          operatorId: 'GUARD_FORCE_TRUE',
-          tier: guardTier,
-          kind: 'expr',
-          mutatedText: 'true',
-          isTopLevel,
-          fixHint: `Guard \`if (${condText})\` survived being forced true${envNote} — add a test where \`${condText}\` is false and assert the branch does NOT run.`,
-        });
-        if (!soleExitStmt && !eqFastPath) {
+        if (cond.kind !== ts.SyntaxKind.TrueKeyword && cond.kind !== ts.SyntaxKind.FalseKeyword) {
+          // Skip forcing cache-lookup / comparator-identity fast paths to false (equivalent perf-only mutant),
+          // while keeping GUARD_FORCE_TRUE so returning bogus cached/0 values is still caught!
           addSite({
             node: cond,
-            operatorId: 'GUARD_FORCE_FALSE',
+            operatorId: 'GUARD_FORCE_TRUE',
             tier: guardTier,
             kind: 'expr',
-            mutatedText: 'false',
+            mutatedText: 'true',
             isTopLevel,
-            fixHint: `Guard \`if (${condText})\` survived being forced false${envNote} — add a test where \`${condText}\` is true and assert the guarded behavior runs.`,
+            fixHint: `Guard \`if (${condText})\` survived being forced true${envNote} — add a test where \`${condText}\` is false and assert the branch does NOT run.`,
+          });
+          if (!soleExitStmt && !eqFastPath) {
+            addSite({
+              node: cond,
+              operatorId: 'GUARD_FORCE_FALSE',
+              tier: guardTier,
+              kind: 'expr',
+              mutatedText: 'false',
+              isTopLevel,
+              fixHint: `Guard \`if (${condText})\` survived being forced false${envNote} — add a test where \`${condText}\` is true and assert the guarded behavior runs.`,
+            });
+          }
+        }
+
+        if (soleExitStmt && ts.isReturnStatement(soleExitStmt) && !eqFastPath) {
+          const retText = compactPreview(soleExitStmt.getText(sf));
+          const fastPathNote = fastPathAnnotated
+            ? ' (annotated fast-path — verify if equivalent or add `// mutaprobe-ignore-next-line`)'
+            : '';
+          addSite({
+            node: soleExitStmt,
+            operatorId: 'EARLY_RETURN_DROP',
+            tier: guardTier,
+            kind: 'stmt',
+            mutatedText: '{}',
+            isTopLevel,
+            fixHint: `Early exit \`${retText}\` survived removal${fastPathNote} — add a test triggering this early return and assert the returned value and skipped side effects.`,
           });
         }
-      }
-
-      if (soleExitStmt && ts.isReturnStatement(soleExitStmt) && !eqFastPath) {
-        const retText = compactPreview(soleExitStmt.getText(sf));
-        const fastPathNote = fastPathAnnotated
-          ? ' (annotated fast-path — verify if equivalent or add `// mutaprobe-ignore-next-line`)'
-          : '';
-        addSite({
-          node: soleExitStmt,
-          operatorId: 'EARLY_RETURN_DROP',
-          tier: guardTier,
-          kind: 'stmt',
-          mutatedText: '{}',
-          isTopLevel,
-          fixHint: `Early exit \`${retText}\` survived removal${fastPathNote} — add a test triggering this early return and assert the returned value and skipped side effects.`,
-        });
       }
     }
 
@@ -444,15 +449,15 @@ export function selectMutantBudget(mutants: MutantSite[], maxMutants: number): M
       byFile.set(m.relPath, list);
     }
     const files = [...byFile.keys()].sort();
+    const cursors = new Array<number>(files.length).fill(0);
     const picked: MutantSite[] = [];
     let progress = true;
     while (picked.length < limit && progress) {
       progress = false;
-      for (const f of files) {
-        if (picked.length >= limit) break;
-        const next = byFile.get(f)!.shift();
-        if (next) {
-          picked.push(next);
+      for (let i = 0; i < files.length && picked.length < limit; i++) {
+        const list = byFile.get(files[i])!;
+        if (cursors[i] < list.length) {
+          picked.push(list[cursors[i]++]);
           progress = true;
         }
       }
@@ -480,12 +485,13 @@ export function selectMutantBudget(mutants: MutantSite[], maxMutants: number): M
 
 export async function planMutants(
   spans: FileDiffSpan[],
-  options?: { maxMutants?: number },
+  options?: { maxMutants?: number; fileCache?: Map<string, string> },
 ): Promise<MutantSite[]> {
   const all: MutantSite[] = [];
   for (const span of spans) {
     if (!fs.existsSync(span.absPath)) continue;
-    const content = fs.readFileSync(span.absPath, 'utf8');
+    const content = options?.fileCache?.get(span.absPath) ?? fs.readFileSync(span.absPath, 'utf8');
+    options?.fileCache?.set(span.absPath, content);
     all.push(
       ...planMutantsForFile({
         absPath: span.absPath,
@@ -513,7 +519,7 @@ export function emitSchemataForFile(
 ): SchemataFileResult {
   const s = new MagicString(content);
   if (mutants.length === 0) {
-    const map = s.generateMap({ source: relPath, file: relPath, includeContent: true, hires: true });
+    const map = s.generateMap({ source: relPath, file: relPath, includeContent: true, hires: false });
     return { absPath, relPath, code: content, map: map.toString(), mutantIds: [] };
   }
   const isTs = TS_EXTS.has(path.extname(absPath).toLowerCase());
@@ -554,16 +560,15 @@ export function emitSchemataForFile(
     }
   }
 
-  const helper = isTs
-    ? `\nfunction __MP_H__(i: number){const g=globalThis as any;if(g.__MP_M__===0){g.__MP_HIT__?.(i);g.__MP_BC__=(g.__MP_BC__||0)+1;}else if(g.__MP_LIM__&&++g.__MP_C__>g.__MP_LIM__){throw new Error('__MP_HIT_LIMIT__');}}\n`
-    : `\nfunction __MP_H__(i){const g=globalThis;if(g.__MP_M__===0){g.__MP_HIT__?.(i);g.__MP_BC__=(g.__MP_BC__||0)+1;}else if(g.__MP_LIM__&&++g.__MP_C__>g.__MP_LIM__){throw new Error('__MP_HIT_LIMIT__');}}\n`;
-  s.append(helper);
+  s.append(
+    `\nfunction __MP_H__(i${isTs ? ': number' : ''}){const g=${gRef};if(g.__MP_M__===0){g.__MP_HIT__?.(i);g.__MP_BC__=(g.__MP_BC__||0)+1;}else if(g.__MP_LIM__&&++g.__MP_C__>g.__MP_LIM__){throw new Error('__MP_HIT_LIMIT__');}}\n`,
+  );
 
   const map = s.generateMap({
     source: relPath,
     file: relPath,
     includeContent: true,
-    hires: true,
+    hires: false,
   });
 
   return {
@@ -575,7 +580,10 @@ export function emitSchemataForFile(
   };
 }
 
-export async function buildSchemataPlan(mutants: MutantSite[]): Promise<SchemataPlan> {
+export async function buildSchemataPlan(
+  mutants: MutantSite[],
+  fileCache?: Map<string, string>,
+): Promise<SchemataPlan> {
   const byAbs = new Map<string, MutantSite[]>();
   for (const m of mutants) {
     const list = byAbs.get(m.absPath) ?? [];
@@ -585,7 +593,7 @@ export async function buildSchemataPlan(mutants: MutantSite[]): Promise<Schemata
 
   const filesByAbsPath = new Map<string, SchemataFileResult>();
   for (const [absPath, fileMutants] of byAbs.entries()) {
-    const content = fs.readFileSync(absPath, 'utf8');
+    const content = fileCache?.get(absPath) ?? fs.readFileSync(absPath, 'utf8');
     const relPath = fileMutants[0].relPath;
     filesByAbsPath.set(absPath, emitSchemataForFile(absPath, relPath, content, fileMutants));
   }

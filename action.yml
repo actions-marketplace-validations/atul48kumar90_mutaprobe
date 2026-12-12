@@ -1,5 +1,5 @@
 name: 'mutaprobe'
-description: 'Sub-second diff-scoped Mutant Schemata & AI test-theater gate for Vitest and TS/JS PRs'
+description: 'Sub-second diff-scoped Mutant Schemata & AI test-theater gate for Vitest, Node, Bun, Jest, and TS/JS PRs'
 branding:
   icon: 'shield'
   color: 'orange'
@@ -8,6 +8,10 @@ inputs:
     description: 'Git base ref to diff against (defaults to PR base branch)'
     required: false
     default: ''
+  runner:
+    description: 'Test runner override: auto | vitest | node | bun | jest'
+    required: false
+    default: 'auto'
   strict:
     description: 'Fail on HIGH-tier boundary/logic survivors and weak assertions'
     required: false
@@ -30,6 +34,7 @@ runs:
       env:
         INPUT_BASE_REF: ${{ inputs.base-ref }}
         GITHUB_BASE_REF: ${{ github.base_ref }}
+        INPUT_RUNNER: ${{ inputs.runner }}
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_MAX_MUTANTS: ${{ inputs.max-mutants }}
       run: |
@@ -37,7 +42,7 @@ runs:
         if [ -z "$BASE" ] && [ -n "$GITHUB_BASE_REF" ]; then
           BASE="origin/$GITHUB_BASE_REF"
         fi
-        ARGS=(check --max-mutants "$INPUT_MAX_MUTANTS" --format markdown)
+        ARGS=(check --runner "$INPUT_RUNNER" --max-mutants "$INPUT_MAX_MUTANTS" --format markdown)
         if [ -n "$BASE" ]; then
           ARGS+=(--base "$BASE")
         fi
@@ -46,7 +51,7 @@ runs:
         fi
         set +e
         REPORT_PATH="${RUNNER_TEMP:-/tmp}/mutaprobe-report.md"
-        npx --yes mutaprobe@0.1.0 "${ARGS[@]}" > "$REPORT_PATH"
+        npx --yes mutaprobe@0.2.0 "${ARGS[@]}" > "$REPORT_PATH"
         CODE=$?
         set -e
         echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
@@ -61,26 +66,30 @@ runs:
           const path = require('path');
           const reportPath = path.join(process.env.RUNNER_TEMP || '/tmp', 'mutaprobe-report.md');
           const body = fs.readFileSync(reportPath, 'utf8');
-          const { data: comments } = await github.rest.issues.listComments({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            issue_number: context.issue.number,
-          });
-          const existing = comments.find(c => c.body && c.body.includes('<!-- mutaprobe-report -->'));
-          if (existing) {
-            await github.rest.issues.updateComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              comment_id: existing.id,
-              body,
-            });
-          } else {
-            await github.rest.issues.createComment({
+          try {
+            const { data: comments } = await github.rest.issues.listComments({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
-              body,
             });
+            const existing = comments.find(c => c.body && c.body.includes('<!-- mutaprobe-report -->'));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+          } catch (err) {
+            core.warning(`Could not post PR comment (expected on external fork PRs): ${err && err.message ? err.message : err}`);
           }
 
     - name: Enforce exit status

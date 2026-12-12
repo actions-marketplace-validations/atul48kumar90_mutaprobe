@@ -14,7 +14,8 @@ A green test suite only proves code executed — not that your tests notice when
      ```bash
      npx mutaprobe check
      ```
-   - For non-Vitest TS/JS repos, run the `<100ms` static audit:
+     (Auto-detects **Vitest**, **Node `node:test`**, **Bun `bun test`**, and **Jest**.)
+   - For other TS/JS test runners (Mocha, AVA, uvu, Tap), run the `<100ms` static audit:
      ```bash
      npx mutaprobe audit
      ```

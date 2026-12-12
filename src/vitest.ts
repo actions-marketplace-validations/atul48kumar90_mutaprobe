@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import type { TestSpecification, Vitest } from 'vitest/node';
 import type {
   BaselineResult,
@@ -18,7 +19,8 @@ export interface RunnerOptions {
 }
 
 export interface RunnerAdapter {
-  readonly name: 'vitest';
+  readonly name: 'vitest' | 'node' | 'bun' | 'jest';
+  readonly concurrency?: number;
   detect(cwd: string): Promise<boolean>;
   runBaseline(plan: SchemataPlan, options: RunnerOptions): Promise<BaselineResult>;
   runMutant(mutant: MutantSite, coveringTests: TestRef[], options: RunnerOptions): Promise<MutantOutcome>;
@@ -67,13 +69,28 @@ export function prefersForksPool(cwd: string): boolean {
   return false;
 }
 
-function resolveSetupFilePath(): string {
-  const selfPath = fileURLToPath(import.meta.url);
-  const ext = path.extname(selfPath);
-  return fileURLToPath(new URL(`./vitest-setup${ext}`, import.meta.url));
+function resolveVitestImportUrlFromPkg(pkgPath: string): string {
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+    exports?: Record<string, any>;
+    module?: string;
+    main?: string;
+  };
+  const rootExport = pkg.exports?.['.'];
+  const importRel =
+    typeof rootExport === 'string'
+      ? rootExport
+      : typeof rootExport?.import === 'string'
+        ? rootExport.import
+        : typeof rootExport?.import?.default === 'string'
+          ? rootExport.import.default
+          : pkg.module ?? pkg.main ?? './dist/index.js';
+  return pathToFileURL(path.resolve(path.dirname(pkgPath), importRel)).href;
 }
 
-async function loadVitestNode(cwd: string): Promise<typeof import('vitest/node')> {
+async function loadVitestNode(cwd: string): Promise<{
+  mod: typeof import('vitest/node');
+  vitestImportSpecifier: string;
+}> {
   try {
     const req = createRequire(path.join(cwd, 'package.json'));
     const pkgPath = req.resolve('vitest/package.json');
@@ -81,12 +98,67 @@ async function loadVitestNode(cwd: string): Promise<typeof import('vitest/node')
     const major = Number((pkg.version ?? '0').split('.')[0]);
     if (major >= 3) {
       const resolved = req.resolve('vitest/node');
-      return (await import(pathToFileURL(resolved).href)) as typeof import('vitest/node');
+      return {
+        mod: (await import(pathToFileURL(resolved).href)) as typeof import('vitest/node'),
+        vitestImportSpecifier: resolveVitestImportUrlFromPkg(pkgPath),
+      };
     }
   } catch {
     // Fall back to mutaprobe's bundled Vitest 3+ runtime
   }
-  return await import('vitest/node');
+  let fallbackSpec = 'vitest';
+  try {
+    const req = createRequire(import.meta.url);
+    fallbackSpec = resolveVitestImportUrlFromPkg(req.resolve('vitest/package.json'));
+  } catch {
+    // keep bare 'vitest'
+  }
+  return {
+    mod: await import('vitest/node'),
+    vitestImportSpecifier: fallbackSpec,
+  };
+}
+
+function buildVitestSetupSource(vitestImportSpecifier: string): string {
+  return `import { afterEach, beforeEach, inject } from ${JSON.stringify(vitestImportSpecifier)};
+
+const g = globalThis;
+
+function readProvided(key, fallback) {
+  try {
+    const val = inject(key);
+    return val !== undefined ? val : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+g.__MP_M__ = readProvided('mutaprobeActiveMutant', 0);
+g.__MP_LIM__ = readProvided('mutaprobeHitLimit', 0);
+g.__MP_C__ = 0;
+g.__MP_BC__ = 0;
+
+let currentHits = new Set();
+
+g.__MP_HIT__ = (id) => {
+  currentHits.add(id);
+};
+
+beforeEach(() => {
+  g.__MP_M__ = readProvided('mutaprobeActiveMutant', 0);
+  g.__MP_LIM__ = readProvided('mutaprobeHitLimit', 0);
+  g.__MP_C__ = 0;
+  g.__MP_BC__ = 0;
+  currentHits = new Set();
+});
+
+afterEach((ctx) => {
+  if (g.__MP_M__ === 0 && currentHits.size > 0) {
+    ctx.task.meta.mutaprobeHits = [...currentHits];
+    ctx.task.meta.mutaprobeHitCount = g.__MP_BC__ || 0;
+  }
+});
+`;
 }
 
 function escapeRegExp(str: string): string {
@@ -100,6 +172,7 @@ function makeTestKey(file: string, name: string): string {
 export class VitestAdapter implements RunnerAdapter {
   readonly name = 'vitest' as const;
   private vitest: Vitest | null = null;
+  private setupTmpDir: string | null = null;
   private specByFile = new Map<string, TestSpecification>();
   private testDurationsMs = new Map<string, number>();
   private maxBaselineHitCount = 0;
@@ -110,13 +183,34 @@ export class VitestAdapter implements RunnerAdapter {
     return detectVitest(cwd);
   }
 
+  private createTempSetupFile(vitestImportSpecifier: string): string {
+    if (!this.setupTmpDir) {
+      this.setupTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mutaprobe-vitest-'));
+      try {
+        fs.chmodSync(this.setupTmpDir, 0o700);
+      } catch {
+        // non-POSIX filesystem
+      }
+    }
+    const setupPath = path.join(this.setupTmpDir, 'vitest-setup.mjs');
+    fs.writeFileSync(setupPath, buildVitestSetupSource(vitestImportSpecifier));
+    return setupPath;
+  }
+
   private async bootVitest(plan: SchemataPlan, cwd: string): Promise<TestSpecification[]> {
-    const setupFile = resolveSetupFilePath();
-    const { createVitest } = await loadVitestNode(cwd);
+    const { mod, vitestImportSpecifier } = await loadVitestNode(cwd);
+    const { createVitest } = mod;
+    const setupFile = this.createTempSetupFile(vitestImportSpecifier);
 
     const filesByAbs = new Map<string, { code: string; map: string }>();
     for (const [absPath, entry] of plan.filesByAbsPath.entries()) {
-      filesByAbs.set(path.resolve(absPath), { code: entry.code, map: entry.map });
+      const payload = { code: entry.code, map: entry.map };
+      filesByAbs.set(path.resolve(absPath), payload);
+      try {
+        filesByAbs.set(fs.realpathSync(absPath), payload);
+      } catch {
+        // ignore if symlink cannot be resolved
+      }
     }
 
     const prePlugin = {
@@ -236,10 +330,17 @@ export class VitestAdapter implements RunnerAdapter {
 
     let baselineOk = runResult.unhandledErrors.length === 0;
     const failedTests: string[] = [];
+    const moduleErrors: string[] = [];
 
     for (const mod of runResult.testModules) {
       const modFile = path.resolve(mod.moduleId);
-      if (!mod.ok()) baselineOk = false;
+      if (!mod.ok()) {
+        baselineOk = false;
+        const errs = typeof mod.errors === 'function' ? mod.errors() : [];
+        for (const e of errs) {
+          moduleErrors.push(String((e as any)?.message ?? e));
+        }
+      }
       for (const testCase of mod.children.allTests()) {
         const res = testCase.result();
         if (res.state === 'failed') {
@@ -283,7 +384,11 @@ export class VitestAdapter implements RunnerAdapter {
         ? undefined
         : failedTests.length > 0
           ? `Baseline test failure(s): ${failedTests.slice(0, 3).join('; ')}`
-          : 'Baseline test run had unhandled errors.',
+          : moduleErrors.length > 0
+            ? `Baseline module error: ${moduleErrors.slice(0, 2).join('; ')}`
+            : runResult.unhandledErrors.length > 0
+              ? `Baseline unhandled error: ${String((runResult.unhandledErrors[0] as any)?.message ?? runResult.unhandledErrors[0])}`
+              : 'Baseline test run had unhandled errors.',
     };
   }
 
@@ -342,9 +447,10 @@ export class VitestAdapter implements RunnerAdapter {
     try {
       for (const bucket of orderedBuckets) {
         const timeoutMs = Math.max(minTimeoutMs, Math.ceil(bucket.estMs * multiplier));
+        const names = bucket.tests.map((t) => t.name).filter(Boolean);
         const pattern =
-          bucket.tests.length <= 20
-            ? new RegExp(bucket.tests.map((t) => escapeRegExp(t.name)).join('|'))
+          names.length > 0 && names.length <= 20
+            ? new RegExp(names.map((n) => escapeRegExp(n)).join('|'))
             : undefined;
 
         for (const project of vitest.projects) {
@@ -422,5 +528,9 @@ export class VitestAdapter implements RunnerAdapter {
       this.vitest = null;
       await this.closeWithTimeout(v, 1500);
     }
+    if (this.setupTmpDir && fs.existsSync(this.setupTmpDir)) {
+      fs.rmSync(this.setupTmpDir, { recursive: true, force: true });
+    }
+    this.setupTmpDir = null;
   }
 }
