@@ -251,7 +251,13 @@ export async function runCheck(
 }
 
 function escapeMd(text: string): string {
-  return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+  const flat = text.replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim();
+  return flat.length > 100 ? `${flat.slice(0, 99)}…` : flat;
+}
+
+function compactText(text: string, maxLen = 100): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > maxLen ? `${flat.slice(0, maxLen - 1)}…` : flat;
 }
 
 export function formatReport(report: CheckReport, format: ReportFormat): string {
@@ -330,12 +336,10 @@ export function formatReport(report: CheckReport, format: ReportFormat): string 
   if (gaps.length > 0) {
     lines.push('', 'Surviving / Uncovered Mutants:');
     for (const g of gaps) {
-      const orig = g.mutant.originalText.replace(/\s+/g, ' ').trim();
-      const mut = g.mutant.mutatedText.replace(/\s+/g, ' ').trim();
       lines.push(
         `  [${g.mutant.tier}] ${g.status}  ${g.mutant.relPath}:${g.mutant.line}  (${g.mutant.operatorId})`,
-        `    - ${orig}`,
-        `    + ${mut}`,
+        `    - ${compactText(g.mutant.originalText)}`,
+        `    + ${compactText(g.mutant.mutatedText)}`,
         `    fix: ${g.mutant.fixHint}`,
       );
     }

@@ -53,6 +53,20 @@ export async function detectVitest(cwd: string): Promise<boolean> {
   return false;
 }
 
+function prefersForksPool(cwd: string): boolean {
+  for (const file of ['vitest.config.ts', 'vitest.config.mts', 'vitest.config.js', 'vitest.config.mjs']) {
+    const p = path.join(cwd, file);
+    if (!fs.existsSync(p)) continue;
+    try {
+      const content = fs.readFileSync(p, 'utf8');
+      if (/\bexecArgv\b|pool\s*:\s*['"]forks['"]/.test(content)) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
 function resolveSetupFilePath(): string {
   const selfPath = fileURLToPath(import.meta.url);
   const ext = path.extname(selfPath);
@@ -124,9 +138,8 @@ export class VitestAdapter implements RunnerAdapter {
       reporters: [noopReporter as any],
       silent: true,
       onConsoleLog: () => false,
-      pool: 'threads',
+      pool: prefersForksPool(cwd) ? ('forks' as const) : ('threads' as const),
       maxWorkers: 1,
-      minWorkers: 1,
       related: [...filesByAbs.keys()],
     };
     const viteOverrides = {
