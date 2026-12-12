@@ -108,7 +108,7 @@ export class VitestAdapter implements RunnerAdapter {
     const prePlugin = {
       name: 'mutaprobe:schemata',
       enforce: 'pre' as const,
-      transform(_code: string, id: string) {
+      load(id: string) {
         const cleanId = path.resolve(id.split('?')[0]);
         const schemata = filesByAbs.get(cleanId);
         return schemata ? { code: schemata.code, map: schemata.map } : null;
