@@ -416,6 +416,7 @@ export default {
       silent: true,
       onConsoleLog: () => false,
       pool: prefersForksPool(cwd) ? ('forks' as const) : ('threads' as const),
+      minWorkers: 1,
       maxWorkers: 1,
       related: [...filesByAbs.keys()],
     };
