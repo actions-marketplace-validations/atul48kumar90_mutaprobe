@@ -1,5 +1,10 @@
 # mutaprobe
 
+[![npm version](https://img.shields.io/npm/v/mutaprobe?color=orange)](https://www.npmjs.com/package/mutaprobe)
+[![CI](https://github.com/atul48kumar90/mutaprobe/actions/workflows/ci.yml/badge.svg)](https://github.com/atul48kumar90/mutaprobe/actions/workflows/ci.yml)
+[![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-mutaprobe-blue?logo=github)](https://github.com/marketplace/actions/mutaprobe)
+[![License: MIT](https://img.shields.io/npm/l/mutaprobe)](LICENSE)
+
 **Sub-second diff-scoped Mutant Schemata & AI test-theater detector for Vitest and TypeScript/JavaScript coding agents.**
 
 AI coding agents (Claude Code, Cursor, Codex, OpenCode) love green checkmarks. They routinely ship tests that mock the module under test, omit assertions, only check `toBeDefined()`, or stay green even when you delete an authorization check.
