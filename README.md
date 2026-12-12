@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/mutaprobe?color=orange)](https://www.npmjs.com/package/mutaprobe)
 [![CI](https://github.com/atul48kumar90/mutaprobe/actions/workflows/ci.yml/badge.svg)](https://github.com/atul48kumar90/mutaprobe/actions/workflows/ci.yml)
 [![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-mutaprobe-blue?logo=github)](https://github.com/marketplace/actions/mutaprobe)
-[![License: MIT](https://img.shields.io/npm/l/mutaprobe)](LICENSE)
+[![License: MIT](https://img.shields.io/npm/l/mutaprobe)](https://github.com/atul48kumar90/mutaprobe/blob/main/LICENSE)
 
 **Sub-second diff-scoped Mutant Schemata & AI test-theater detector for Vitest, Node (`node:test`), Bun (`bun test`), Jest, and TypeScript/JavaScript coding agents.**
 
@@ -27,9 +27,9 @@ Measured locally on `fixtures/vitest-app` (18 deduplicated mutants across `prici
 
 **5.0× faster** even on a 4-file repo — and the speedup grows with repository size because `mutaprobe` never copies files or cold-boots Vitest per mutant.
 
-### Real-World OSS Validation (Vitest 1.6 – 5.1)
+### Real-World OSS Validation (Vitest 1.6 – 5.1, Node `node:test`, Bun, Jest)
 
-Tested across 20+ open-source repositories spanning Vitest 1–5, React/jsdom, Vite macro plugins, AST parsers, and `node:test`:
+Tested across 20+ open-source repositories spanning Vitest 1–5, React/jsdom, Vite macro plugins, AST parsers, `node:test`, `bun test`, and Jest:
 
 | Repository | Ecosystem / Vitest | Result | Time |
 |---|---|---|---:|
@@ -62,10 +62,10 @@ Tested across 20+ open-source repositories spanning Vitest 1–5, React/jsdom, V
 ## Quickstart
 
 ```bash
-# Run static test-theater audit + warm Vitest Mutant Schemata on your current git diff
+# Run static test-theater audit + warm Mutant Schemata (Vitest, Node, Bun, Jest) on your current git diff
 npx mutaprobe check
 
-# Run <100ms runner-agnostic static test-theater audit only (works on Vitest, Jest, Node, Bun)
+# Run <100ms runner-agnostic static test-theater audit only (works on any TS/JS test runner)
 npx mutaprobe audit
 
 # One-command setup for Claude Code Stop hook, cross-harness SKILL.md, MCP config, and GitHub Action
@@ -138,6 +138,8 @@ Exposes **only 2 lean tools** (minimal context token footprint):
 ### 3. Cross-Harness Agent Skill
 ```bash
 npx mutaprobe init --skill
+# Or install globally via the skills CLI:
+npx skills add atul48kumar90/mutaprobe -g -y
 ```
 Installs `.agents/skills/mutaprobe/SKILL.md` so Claude Code, Cursor, and Codex know to verify their tests before finishing a task.
 
@@ -147,7 +149,7 @@ npx mutaprobe init --gha
 ```
 Or reference the action directly in `.github/workflows/mutaprobe.yml` (with `pull-requests: write` permission for sticky PR comments):
 ```yaml
-- uses: atul48kumar90/mutaprobe@v0.2.0
+- uses: atul48kumar90/mutaprobe@v0.2.1
   with:
     runner: 'auto'
     strict: 'false'
@@ -170,7 +172,7 @@ Posts and updates a single sticky `<!-- mutaprobe-report -->` PR comment with **
 - `WEAK_ASSERTION_ONLY` (`HIGH`) — test only checks `toBeDefined` / `toBeTruthy` / `not.toThrow`
 - `MOCK_ONLY_ASSERTION` (`HIGH`) — test only checks `toHaveBeenCalled*` without asserting return values or state
 
-### 8 High-Signal Mutant Operators (Vitest Warm Schemata)
+### 8 High-Signal Mutant Operators (Diff-Scoped Mutant Schemata)
 Auto-prunes types, imports, comments, `console.*`/`logger.*`, `new Error(...)` message strings, and equivalent fast-paths (`if (a === b) return 0;`, `cache.has(k)` cache hits), and auto-downgrades runtime/env feature guards (`typeof process`, `typeof window`, `process.versions.*`) and `// fast-path` annotated shortcuts from `CRITICAL` to `HIGH`. Use `// mutaprobe-ignore` or `// mutaprobe-ignore-next-line` for any custom equivalent fast-path:
 - **`CRITICAL` (blocks by default)**: `GUARD_FORCE_TRUE/FALSE`, `EARLY_RETURN_DROP`, `THROW_DROP`, `AWAIT_DROP`, `CATCH_SWALLOW`
 - **`HIGH` (warns by default; blocks with `--strict`)**: `BOUNDARY_SHIFT` (`<`↔`<=`, `>`↔`>=`), `EQUALITY_FLIP` (`===`↔`!==`), `LOGICAL_OR_RETURN_FLIP` (`&&`↔`||`, `!x`, `??`, `return true`↔`false`)
@@ -181,21 +183,21 @@ Auto-prunes types, imports, comments, `console.*`/`logger.*`, `new Error(...)` m
 
 ```text
 mutaprobe [check] [--base <ref>] [--staged] [--files <path>] [--ignore <glob>] [--runner auto|vitest|node|bun|jest] [--max-mutants <n>] [--strict] [--format text|json|markdown|hook] [--ci]
-mutaprobe audit   [--base <ref>] [--staged] [--files <path>] [--ignore <glob>] [--strict] [--format text|json]
+mutaprobe audit   [--base <ref>] [--staged] [--files <path>] [--ignore <glob>] [--strict] [--format text|json|markdown]
 mutaprobe init    [--claude] [--cursor] [--codex] [--antigravity] [--copilot] [--skill] [--mcp] [--gha] [--mutate] [-g|--global] [--all]
 mutaprobe mcp
 ```
 
 Add `.mutaprobeignore` at repo root (standard glob syntax, `#` comments) to exclude CLI entrypoints or generated files from mutation checks.
 
-Exit codes: `0` pass / no executable changes · `1` critical findings · `2` Claude Stop hook block · `3` baseline tests failed · `4` config/git error.
+Exit codes: `0` pass / no executable changes · `1` critical findings · `2` Agent Stop hook block (Claude / Antigravity) · `3` baseline tests failed · `4` config/git error.
 
 ---
 
 ## Honest Limitations
 
 - **Mutation testing measures regression sensitivity, not requirement correctness.** If both the implementation and tests encode the same misunderstanding of a product spec, mutants will still die. Pair `mutaprobe` with spec-first review (e.g. `/grill-me` or TDD).
-- **Warm mutation testing supports Vitest in v1.** Static `mutaprobe audit` works on every TS/JS runner (Jest, Node, Bun, Vitest) today.
+- **Mutant Schemata supports Vitest (`>=3.0.0` when `mutaprobe` is installed globally; Vitest 1–2 works when `mutaprobe` is installed locally in the repo), Node (`node:test`), Bun (`bun test`), and Jest.** Static `mutaprobe audit` works on every TS/JS test runner (including Mocha, AVA, uvu, Tap, Playwright).
 
 ---
 
