@@ -403,11 +403,13 @@ export default {
       timeoutMs,
     });
     const durationMs = Math.round(performance.now() - startMs);
-    if (res.timedOut || /__MP_HIT_LIMIT__/.test(res.stderr + res.stdout)) {
-      return { mutant, status: 'KILLED_TIMEOUT', coveringTests, durationMs };
+    const file = coveringTests[0]?.file ?? '';
+    const killedBy = file ? { file, name: file } : undefined;
+    if (res.timedOut || (res.exitCode !== 0 && /__MP_HIT_LIMIT__/.test(res.stderr + res.stdout))) {
+      return { mutant, status: 'KILLED_TIMEOUT', killedBy, coveringTests, durationMs };
     }
     if (res.exitCode !== 0) {
-      return { mutant, status: 'KILLED', coveringTests, durationMs };
+      return { mutant, status: 'KILLED', killedBy, coveringTests, durationMs };
     }
     return { mutant, status: 'SURVIVED', coveringTests, durationMs };
   }
@@ -580,8 +582,9 @@ export default {
           baselineOk = false;
           failedTests.push(`${path.relative(cwd, modFile)} > ${testCase.fullName}`);
         }
+        const refName = testCase.fullName || testCase.name;
         const dur = testCase.diagnostic()?.duration ?? 50;
-        this.testDurationsMs.set(makeTestKey(modFile, testCase.name), dur);
+        this.testDurationsMs.set(makeTestKey(modFile, refName), dur);
 
         const meta = testCase.meta() as Record<string, unknown>;
         if (typeof meta.mutaprobeHitCount === 'number' && meta.mutaprobeHitCount > this.maxBaselineHitCount) {
@@ -596,11 +599,11 @@ export default {
               seen = new Set<string>();
               hitDedup.set(rawId, seen);
             }
-            const key = makeTestKey(modFile, testCase.name);
+            const key = makeTestKey(modFile, refName);
             if (!seen.has(key)) {
               seen.add(key);
               const refs = hitMap.get(rawId) ?? [];
-              refs.push({ file: modFile, name: testCase.name });
+              refs.push({ file: modFile, name: refName });
               hitMap.set(rawId, refs);
             }
           }
@@ -684,7 +687,9 @@ export default {
     try {
       for (const bucket of orderedBuckets) {
         const timeoutMs = Math.max(minTimeoutMs, Math.ceil(bucket.estMs * multiplier));
-        const names = bucket.tests.map((t) => t.name).filter(Boolean);
+        const names = bucket.tests
+          .map((t) => (t.name.includes(' > ') ? t.name.slice(t.name.lastIndexOf(' > ') + 3) : t.name))
+          .filter(Boolean);
         const pattern =
           names.length > 0 && names.length <= 20
             ? new RegExp(names.map((n) => escapeRegExp(n)).join('|'))
@@ -706,7 +711,7 @@ export default {
             timedOut = true;
             void vitest.cancelCurrentRun('keyboard-input');
             resolve('TIMEOUT');
-          }, timeoutMs + 500);
+          }, timeoutMs + 2000);
         });
 
         const outcome = await Promise.race([runPromise, timeoutPromise]);
@@ -720,10 +725,22 @@ export default {
           const wedged = this.vitest;
           this.vitest = null;
           if (wedged) await this.closeWithTimeout(wedged, 500);
-          return { mutant, status: 'KILLED_TIMEOUT', coveringTests, durationMs };
+          return {
+            mutant,
+            status: 'KILLED_TIMEOUT',
+            killedBy: { file: fileId, name: fileId },
+            coveringTests,
+            durationMs,
+          };
         }
         if (outcome.unhandledErrors.length > 0) {
-          return { mutant, status: 'KILLED', coveringTests, durationMs };
+          return {
+            mutant,
+            status: 'KILLED',
+            killedBy: { file: fileId, name: fileId },
+            coveringTests,
+            durationMs,
+          };
         }
 
         for (const mod of outcome.testModules) {
@@ -745,7 +762,13 @@ export default {
             }
           }
           if (!mod.ok()) {
-            return { mutant, status: 'KILLED', coveringTests, durationMs };
+            return {
+              mutant,
+              status: 'KILLED',
+              killedBy: { file: fileId, name: fileId },
+              coveringTests,
+              durationMs,
+            };
           }
         }
       }

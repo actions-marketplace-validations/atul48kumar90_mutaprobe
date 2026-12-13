@@ -1,5 +1,5 @@
 name: 'mutaprobe'
-description: 'Sub-second diff-scoped Mutant Schemata & AI test-theater gate for Vitest, Node, Bun, Jest, Python, and monorepo PRs'
+description: 'Sub-second diff-scoped Mutant Schemata & AI test-theater gate for Vitest, Node, Bun, Jest, Python, and monorepo PRs. Configure this workflow as a required status check so skipped runs cannot bypass the HEAD stamp.'
 branding:
   icon: 'shield'
   color: 'orange'
@@ -67,7 +67,7 @@ runs:
         if [ -z "$BASE" ] && [ -n "$GITHUB_BASE_REF" ]; then
           BASE="origin/$GITHUB_BASE_REF"
         fi
-        ARGS=(check --runner "$INPUT_RUNNER" --max-mutants "$INPUT_MAX_MUTANTS" --format markdown)
+        ARGS=(check --runner "$INPUT_RUNNER" --max-mutants "$INPUT_MAX_MUTANTS" --format markdown --stamp)
         if [ -n "$BASE" ]; then
           ARGS+=(--base "$BASE")
         fi
@@ -83,8 +83,10 @@ runs:
         if [ "$INPUT_UPLOAD_SARIF" = "true" ] && [ -z "$SARIF_OUT" ]; then
           SARIF_OUT="$TMP_DIR/mutaprobe.sarif"
         fi
+        TMP_SARIF_OUT=""
         if [ -n "$SARIF_OUT" ]; then
-          ARGS+=(--sarif-out "$SARIF_OUT")
+          TMP_SARIF_OUT="$TMP_DIR/mutaprobe-out.sarif"
+          ARGS+=(--sarif-out "$TMP_SARIF_OUT")
         fi
         if [ -n "$INPUT_BASELINE_FILE" ]; then
           ARGS+=(--baseline "$INPUT_BASELINE_FILE")
@@ -97,9 +99,71 @@ runs:
         fi
         set +e
         REPORT_PATH="$TMP_DIR/mutaprobe-report.md"
-        npx --yes mutaprobe@0.3.0 "${ARGS[@]}" > "$REPORT_PATH"
+        npx --yes mutaprobe@0.4.0 "${ARGS[@]}" > "$REPORT_PATH"
         CODE=$?
+        if [ "$CODE" -eq 0 ] && ! npx --yes mutaprobe@0.4.0 stamp --require; then
+          echo "mutaprobe stamp does not match HEAD" >&2
+          CODE=1
+        fi
         set -e
+        if [ -n "$TMP_SARIF_OUT" ] && [ -f "$TMP_SARIF_OUT" ]; then
+          if [ "$SARIF_OUT" != "$TMP_SARIF_OUT" ]; then
+            TMP_SARIF_OUT="$TMP_SARIF_OUT" SARIF_OUT="$SARIF_OUT" TMP_DIR="$TMP_DIR" INPUT_SARIF_FILE="$INPUT_SARIF_FILE" node -e '
+              const fs = require("node:fs");
+              const path = require("node:path");
+              const src = process.env.TMP_SARIF_OUT;
+              const dstInput = process.env.SARIF_OUT;
+              const explicit = Boolean(process.env.INPUT_SARIF_FILE);
+              if (!dstInput || dstInput.startsWith("-")) {
+                console.error("Invalid sarif-file output path.");
+                process.exit(4);
+              }
+              const baseDir = explicit ? process.cwd() : process.env.TMP_DIR;
+              const resolvedBase = path.resolve(baseDir);
+              const realBase = fs.realpathSync(resolvedBase);
+              const candidate = explicit ? path.resolve(resolvedBase, dstInput) : path.resolve(dstInput);
+              let rel = path.relative(resolvedBase, candidate);
+              if ((!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) && realBase !== resolvedBase) {
+                rel = path.relative(realBase, candidate);
+              }
+              if (!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+                console.error("Refusing to write SARIF outside allowed directory.");
+                process.exit(4);
+              }
+              const parts = rel.split(path.sep);
+              if (parts.some((s) => !s || s === "." || s === "..")) {
+                console.error("Invalid SARIF path segments.");
+                process.exit(4);
+              }
+              let cur = realBase;
+              for (const seg of parts.slice(0, -1)) {
+                cur = path.join(cur, seg);
+                let st = null;
+                try { st = fs.lstatSync(cur); } catch (e) { if (e.code !== "ENOENT") throw e; }
+                if (!st) { fs.mkdirSync(cur); st = fs.lstatSync(cur); }
+                if (st.isSymbolicLink() || !st.isDirectory()) {
+                  console.error("Refusing symlinked directory in SARIF output path.");
+                  process.exit(4);
+                }
+              }
+              const target = path.join(cur, parts[parts.length - 1]);
+              try {
+                const st = fs.lstatSync(target);
+                if (st.isSymbolicLink() || !st.isFile()) {
+                  console.error("Refusing symlinked SARIF output file.");
+                  process.exit(4);
+                }
+              } catch (e) { if (e.code !== "ENOENT") throw e; }
+              if (fs.lstatSync(src).isSymbolicLink()) {
+                console.error("Refusing symlinked temporary SARIF file.");
+                process.exit(4);
+              }
+              const data = fs.readFileSync(src);
+              const fd = fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0), 0o644);
+              try { fs.writeFileSync(fd, data); } finally { fs.closeSync(fd); }
+            '
+          fi
+        fi
         echo "report_path=$REPORT_PATH" >> "$GITHUB_OUTPUT"
         if [ -n "$SARIF_OUT" ] && [ -f "$SARIF_OUT" ]; then
           echo "sarif_path=$SARIF_OUT" >> "$GITHUB_OUTPUT"

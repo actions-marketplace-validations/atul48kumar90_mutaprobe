@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { readFileNoFollow } from './exec.js';
 import type { DiffMode, DiffSlice, FileDiffSpan } from './types.js';
 
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py']);
@@ -21,7 +22,7 @@ const JS_TEST_FILE_PATTERN =
   /(^|\/)(__tests__|tests?)\/.*\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$|\.(test|spec|test-d|spec-d|tst|e2e|integration)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const PY_TEST_FILE_PATTERN = /(^|\/)(test_[^/]+\.py|[^/]+_test\.py)$/;
 const PY_NON_TEST_BASENAMES = new Set(['__init__.py', 'conftest.py', 'setup.py']);
-const HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 export function normalizePosix(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
@@ -141,6 +142,17 @@ function matchGlobLinear(pattern: string, text: string): boolean {
   return false;
 }
 
+export function pathMatchesPattern(pattern: string, relPath: string): boolean {
+  const normalized = normalizePosix(relPath).replace(/^\/+/, '');
+  return matchGlobLinear(pattern, normalized);
+}
+
+export function isSnapshotArtifact(relPath: string): boolean {
+  const normalized = normalizePosix(relPath);
+  if (normalized.split('/').some((seg) => IGNORED_SEGMENTS.has(seg))) return false;
+  return normalized.endsWith('.snap') || normalized.includes('__snapshots__/');
+}
+
 export function isIgnoredPath(relPath: string, patterns: string[]): boolean {
   if (patterns.length === 0) return false;
   const normalized = normalizePosix(relPath).replace(/^\/+/, '');
@@ -183,6 +195,7 @@ function splitAndSort(
   mode: DiffMode,
   baseRef?: string,
   ignorePatterns: string[] = [],
+  forceKeep: Set<string> = new Set(),
 ): DiffSlice {
   const sourceFiles: FileDiffSpan[] = [];
   const testFiles: FileDiffSpan[] = [];
@@ -190,12 +203,64 @@ function splitAndSort(
   for (const relPath of [...byPath.keys()].sort()) {
     if (isIgnoredPath(relPath, ignorePatterns)) continue;
     const span = byPath.get(relPath)!;
-    if (span.addedLines.size === 0 && span.removedLines.length === 0) continue;
+    if (span.addedLines.size === 0 && span.removedLines.length === 0 && !forceKeep.has(relPath)) continue;
     if (span.isTest) testFiles.push(span);
     else sourceFiles.push(span);
   }
 
   return { mode, baseRef, sourceFiles, testFiles };
+}
+
+export function stepUnifiedHunks(
+  rawDiff: string,
+  handlers: {
+    onFileHeader?: (line: string) => void;
+    onAddedLine: (newLine: number, content: string) => void;
+    onRemovedLine: (oldLine: number, content: string) => void;
+  },
+): void {
+  let nextNew = 0;
+  let nextOld = 0;
+  let oldRemaining = 0;
+  let newRemaining = 0;
+
+  for (const line of rawDiff.split(/\r?\n/)) {
+    if (oldRemaining > 0 || newRemaining > 0) {
+      if (line.startsWith('+')) {
+        handlers.onAddedLine(nextNew, line.slice(1));
+        if (nextNew > 0) nextNew += 1;
+        if (newRemaining > 0) newRemaining -= 1;
+        continue;
+      }
+      if (line.startsWith('-')) {
+        handlers.onRemovedLine(nextOld, line.slice(1));
+        if (nextOld > 0) nextOld += 1;
+        if (oldRemaining > 0) oldRemaining -= 1;
+        continue;
+      }
+      if (line.startsWith('\\')) continue;
+      if (line.startsWith(' ')) {
+        if (nextNew > 0) nextNew += 1;
+        if (nextOld > 0) nextOld += 1;
+        if (oldRemaining > 0) oldRemaining -= 1;
+        if (newRemaining > 0) newRemaining -= 1;
+        continue;
+      }
+      oldRemaining = 0;
+      newRemaining = 0;
+    }
+    if (line.startsWith('@@')) {
+      const match = HUNK_HEADER_RE.exec(line);
+      if (match) {
+        nextOld = Number(match[1]);
+        oldRemaining = Number(match[2] ?? '1');
+        nextNew = Number(match[3]);
+        newRemaining = Number(match[4] ?? '1');
+      }
+      continue;
+    }
+    handlers.onFileHeader?.(line);
+  }
 }
 
 export function parseUnifiedDiff(
@@ -206,65 +271,107 @@ export function parseUnifiedDiff(
   ignorePatterns: string[] = [],
 ): DiffSlice {
   const byPath = new Map<string, FileDiffSpan>();
+  const forceKeep = new Set<string>();
   let current: FileDiffSpan | null = null;
-  let nextNewLine = 0;
+  let pendingOld: string | null = null;
+  let renameFrom: string | null = null;
 
-  for (const line of rawDiff.split(/\r?\n/)) {
-    if (line.startsWith('diff --git ')) {
-      current = null;
-      continue;
-    }
-    if (line.startsWith('+++ ')) {
-      const target = line.slice(4).trim();
-      if (target === '/dev/null') {
+  stepUnifiedHunks(rawDiff, {
+    onAddedLine(newLine) {
+      if (current && newLine > 0) current.addedLines.add(newLine);
+    },
+    onRemovedLine(_oldLine, content) {
+      if (current) current.removedLines.push(content);
+    },
+    onFileHeader(line) {
+      if (line.startsWith('diff --git ')) {
         current = null;
-        continue;
+        pendingOld = null;
+        renameFrom = null;
+        return;
       }
-      const relPath = normalizePosix(target.startsWith('b/') ? target.slice(2) : target);
-      if (!isSupportedCodeFile(relPath)) {
-        current = null;
-        continue;
+      if (line.startsWith('rename from ')) {
+        renameFrom = normalizePosix(line.slice('rename from '.length).trim());
+        return;
       }
-      let span = byPath.get(relPath);
-      if (!span) {
-        span = {
-          absPath: path.resolve(cwd, relPath),
-          relPath,
-          isTest: isTestFile(relPath),
-          addedLines: new Set<number>(),
-          removedLines: [],
-        };
-        byPath.set(relPath, span);
+      if (line.startsWith('rename to ')) {
+        const renameTo = normalizePosix(line.slice('rename to '.length).trim());
+        if (
+          renameFrom &&
+          ((isSupportedCodeFile(renameFrom) && isTestFile(renameFrom)) || isSnapshotArtifact(renameFrom)) &&
+          !isSnapshotArtifact(renameTo) &&
+          !isTestFile(renameTo) &&
+          !byPath.has(renameFrom)
+        ) {
+          byPath.set(renameFrom, {
+            absPath: path.resolve(cwd, renameFrom),
+            relPath: renameFrom,
+            isTest: true,
+            addedLines: new Set<number>(),
+            removedLines: [],
+          });
+          forceKeep.add(renameFrom);
+        }
+        return;
       }
-      current = span;
-      continue;
-    }
-    if (!current) continue;
+      if (line.startsWith('--- ')) {
+        const target = line.slice(4).trim();
+        pendingOld = target === '/dev/null' ? null : normalizePosix(target.startsWith('a/') ? target.slice(2) : target);
+        return;
+      }
+      if (line.startsWith('+++ ')) {
+        const target = line.slice(4).trim();
+        if (target === '/dev/null') {
+          if (pendingOld && ((isSupportedCodeFile(pendingOld) && isTestFile(pendingOld)) || isSnapshotArtifact(pendingOld))) {
+            let span = byPath.get(pendingOld);
+            if (!span) {
+              span = {
+                absPath: path.resolve(cwd, pendingOld),
+                relPath: pendingOld,
+                isTest: true,
+                addedLines: new Set<number>(),
+                removedLines: [],
+              };
+              byPath.set(pendingOld, span);
+            }
+            forceKeep.add(pendingOld);
+            current = span;
+          } else {
+            current = null;
+          }
+          return;
+        }
+        const relPath = normalizePosix(target.startsWith('b/') ? target.slice(2) : target);
+        if (!isSupportedCodeFile(relPath) && !isSnapshotArtifact(relPath)) {
+          current = null;
+          return;
+        }
+        let span = byPath.get(relPath);
+        if (!span) {
+          span = {
+            absPath: path.resolve(cwd, relPath),
+            relPath,
+            isTest: isSnapshotArtifact(relPath) || isTestFile(relPath),
+            addedLines: new Set<number>(),
+            removedLines: [],
+          };
+          byPath.set(relPath, span);
+        }
+        current = span;
+      }
+    },
+  });
 
-    if (line.startsWith('@@ ')) {
-      const match = HUNK_HEADER_RE.exec(line);
-      if (match) nextNewLine = Number(match[1]);
-      continue;
-    }
-    if (line.startsWith('+') && !line.startsWith('+++')) {
-      if (nextNewLine > 0) {
-        current.addedLines.add(nextNewLine);
-        nextNewLine += 1;
-      }
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
-      current.removedLines.push(line.slice(1));
-    }
-  }
-
-  return splitAndSort(byPath, mode, baseRef, ignorePatterns);
+  return splitAndSort(byPath, mode, baseRef, ignorePatterns, forceKeep);
 }
 
 function addFullFileSpan(byPath: Map<string, FileDiffSpan>, cwd: string, relPath: string): void {
   const normalized = normalizePosix(relPath);
-  if (!isSupportedCodeFile(normalized)) return;
+  if (!isSupportedCodeFile(normalized) && !isSnapshotArtifact(normalized)) return;
   const absPath = path.resolve(cwd, normalized);
-  if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) return;
-  const content = fs.readFileSync(absPath, 'utf8');
+  const res = readFileNoFollow(absPath, cwd);
+  if (!res.ok) return;
+  const content = res.content;
   const trimmed = content.endsWith('\n') ? content.slice(0, -1) : content;
   const lineCount = trimmed === '' ? 0 : trimmed.split(/\r?\n/).length;
   const addedLines = new Set<number>();
@@ -272,14 +379,14 @@ function addFullFileSpan(byPath: Map<string, FileDiffSpan>, cwd: string, relPath
   byPath.set(normalized, {
     absPath,
     relPath: normalized,
-    isTest: isTestFile(normalized),
+    isTest: isSnapshotArtifact(normalized) || isTestFile(normalized),
     addedLines,
     removedLines: [],
   });
 }
 
 function runGit(cwd: string, args: string[]): string {
-  return execFileSync('git', args, {
+  return execFileSync('git', ['-c', 'core.quotePath=false', ...args], {
     cwd,
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
@@ -316,7 +423,7 @@ export async function sliceGitDiff(options: {
   }
 
   if (mode === 'staged') {
-    const rawDiff = runGit(cwd, ['diff', '--cached', '-U0', '--no-color', '--diff-filter=AM']);
+    const rawDiff = runGit(cwd, ['diff', '--cached', '--relative', '-U0', '--no-color', '--diff-filter=AMDRC']);
     return parseUnifiedDiff(rawDiff, cwd, mode, baseRef, ignorePatterns);
   }
 
@@ -325,18 +432,20 @@ export async function sliceGitDiff(options: {
     if (!ref || ref.startsWith('-') || /[\0\r\n]/.test(ref)) {
       throw new Error(`Invalid git base ref "${ref}".`);
     }
-    const rawDiff = runGit(cwd, ['diff', '-U0', '--no-color', '--diff-filter=AM', `${ref}...HEAD`, '--']);
+    const rawDiff = runGit(cwd, ['diff', '--relative', '-U0', '--no-color', '--diff-filter=AMDRC', `${ref}...HEAD`, '--']);
     return parseUnifiedDiff(rawDiff, cwd, mode, ref, ignorePatterns);
   }
 
   const rawDiff = hasHeadCommit(cwd)
-    ? runGit(cwd, ['diff', 'HEAD', '-U0', '--no-color', '--diff-filter=AM'])
-    : runGit(cwd, ['diff', '--cached', '-U0', '--no-color', '--diff-filter=AM']);
+    ? runGit(cwd, ['diff', 'HEAD', '--relative', '-U0', '--no-color', '--diff-filter=AMDRC'])
+    : runGit(cwd, ['diff', '--cached', '--relative', '-U0', '--no-color', '--diff-filter=AMDRC']);
 
   const parsed = parseUnifiedDiff(rawDiff, cwd, mode, baseRef, ignorePatterns);
   const byPath = new Map<string, FileDiffSpan>();
+  const keptFromParsed = new Set<string>();
   for (const s of [...parsed.sourceFiles, ...parsed.testFiles]) {
     byPath.set(s.relPath, s);
+    keptFromParsed.add(s.relPath);
   }
 
   const untracked = runGit(cwd, ['ls-files', '--others', '--exclude-standard'])
@@ -351,5 +460,5 @@ export async function sliceGitDiff(options: {
     }
   }
 
-  return splitAndSort(byPath, mode, baseRef, ignorePatterns);
+  return splitAndSort(byPath, mode, baseRef, ignorePatterns, keptFromParsed);
 }

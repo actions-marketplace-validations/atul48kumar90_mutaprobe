@@ -36,7 +36,7 @@ const TOOLS = [
   {
     name: 'verify_diff',
     description:
-      'Run diff-scoped Mutant Schemata (auto-detects Vitest, Node node:test, Bun test, Jest, Python pytest/unittest, and monorepo workspaces) + static test-theater audit with incremental caching and targeted repair hints.',
+      'Run diff-scoped Mutant Schemata (auto-detects Vitest, Node node:test, Bun test, Jest, Python pytest/unittest, and monorepo workspaces) + static test-theater audit with incremental caching, targeted repair hints, proveRed differential checks, and baseline fingerprint guard.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -54,6 +54,8 @@ const TOOLS = [
         baseline: { type: 'string', description: 'Optional baseline snapshot path for delta/ratchet.' },
         ratchet: { type: 'boolean', description: 'Gate only on score regression below baseline + critical theater.' },
         minScore: { type: 'number', description: 'Minimum required Test Truth Score (0-100).' },
+        proveRed: { type: 'boolean', description: 'Require changed tests to fail when production changes are reverted. Needs base.' },
+        guard: { type: 'boolean', description: 'Fail if a fingerprint killed in the baseline now survives. Needs baseline.' },
       },
       additionalProperties: false,
     },
@@ -97,11 +99,28 @@ export async function handleMcpRequest(
       return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid base: expected string.' } };
     }
     const baseRef = typeof args.base === 'string' && args.base.trim() ? args.base : undefined;
+    if (args.staged !== undefined && typeof args.staged !== 'boolean') {
+      return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid staged: expected boolean.' } };
+    }
+    if (args.strict !== undefined && typeof args.strict !== 'boolean') {
+      return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid strict: expected boolean.' } };
+    }
+    if (args.ignore !== undefined) {
+      if (
+        !Array.isArray(args.ignore) ||
+        args.ignore.length > 50 ||
+        args.ignore.some((v) => typeof v !== 'string' || v.length > 256 || /[\0\r\n]/.test(v))
+      ) {
+        return {
+          jsonrpc: '2.0',
+          id: req.id,
+          error: { code: -32602, message: 'Invalid ignore: expected array of up to 50 safe strings.' },
+        };
+      }
+    }
     const mode = baseRef ? 'range' : args.staged ? 'staged' : 'working';
-    const strict = Boolean(args.strict);
-    const ignore = Array.isArray(args.ignore)
-      ? args.ignore.filter((v): v is string => typeof v === 'string' && v.length <= 256).slice(0, 50)
-      : undefined;
+    const strict = args.strict === true;
+    const ignore = args.ignore as string[] | undefined;
 
     if (name === 'audit_tests') {
       const report = await runAudit({ cwd, mode, baseRef, ignore, strict });
@@ -145,7 +164,10 @@ export async function handleMcpRequest(
         }
         runner = args.runner as (typeof VALID_RUNNERS)[number];
       }
-      const noCache = Boolean(args.noCache);
+      if (args.noCache !== undefined && typeof args.noCache !== 'boolean') {
+        return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid noCache: expected boolean.' } };
+      }
+      const noCache = args.noCache === true;
       let baselinePath: string | undefined;
       if (args.baseline !== undefined) {
         if (typeof args.baseline !== 'string') {
@@ -161,7 +183,10 @@ export async function handleMcpRequest(
         }
         baselinePath = contained;
       }
-      const ratchet = Boolean(args.ratchet);
+      if (args.ratchet !== undefined && typeof args.ratchet !== 'boolean') {
+        return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid ratchet: expected boolean.' } };
+      }
+      const ratchet = args.ratchet === true;
       if (ratchet && !baselinePath) {
         return {
           jsonrpc: '2.0',
@@ -185,6 +210,20 @@ export async function handleMcpRequest(
         }
         minScore = args.minScore;
       }
+      if (args.proveRed !== undefined && typeof args.proveRed !== 'boolean') {
+        return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid proveRed: expected boolean.' } };
+      }
+      if (args.guard !== undefined && typeof args.guard !== 'boolean') {
+        return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid guard: expected boolean.' } };
+      }
+      const proveRed = Boolean(args.proveRed);
+      const guard = Boolean(args.guard);
+      if (proveRed && !baseRef) {
+        return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid arguments: proveRed requires base ref.' } };
+      }
+      if (guard && !baselinePath) {
+        return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid arguments: guard requires baseline path.' } };
+      }
       const report = await runCheck({
         cwd,
         mode,
@@ -197,6 +236,8 @@ export async function handleMcpRequest(
         baselinePath,
         ratchet,
         minScore,
+        proveRed,
+        guard,
       });
       return {
         jsonrpc: '2.0',
@@ -275,7 +316,7 @@ export function startMcpServer(cwd: string): void {
     buffer = Buffer.concat([buffer, chunk]);
     while (buffer.length > 0) {
       const prefix = buffer.subarray(0, 32).toString('ascii');
-      if (/^content-length:/i.test(prefix)) {
+      if (/^(?:content-length|content-type):/i.test(prefix)) {
         useContentLength = true;
         const headerEnd = buffer.indexOf('\r\n\r\n');
         if (headerEnd === -1) return;

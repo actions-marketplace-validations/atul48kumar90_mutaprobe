@@ -65,6 +65,9 @@ npx mutaprobe audit
 
 # One-command setup for Claude Code Stop hook, cross-harness SKILL.md, MCP config, and GitHub Action
 npx mutaprobe init --all
+
+# Require new tests to fail when the production diff is reverted
+npx mutaprobe prove-red --base origin/main
 ```
 
 ### Example Output
@@ -142,7 +145,7 @@ Installs `.agents/skills/mutaprobe/SKILL.md` so Claude Code, Cursor, and Codex k
 ```bash
 npx mutaprobe init --gha
 ```
-Or reference the moving `@v0` major tag (or pinned `@v0.3.0`) in `.github/workflows/mutaprobe.yml` (add `security-events: write` when `upload-sarif: 'true'`):
+Or reference the moving `@v0` major tag (or pinned `@v0.4.0`) in `.github/workflows/mutaprobe.yml` (add `security-events: write` when `upload-sarif: 'true'`):
 ```yaml
 - uses: atul48kumar90/mutaprobe@v0
   with:
@@ -157,6 +160,25 @@ Posts and updates a single sticky `<!-- mutaprobe-report -->` PR comment with **
 
 ---
 
+## Verification & Integrity Gates (v0.4)
+
+- **Differential Red Proof (`prove-red` / `--prove-red`)**: Checks out `--base <ref>` in a temporary git worktree to verify newly added or edited tests fail when the production diff is reverted. Rejects compile/import-only errors (`buildOnly`) as non-proof.
+- **Baseline Kill Guard (`guard --baseline <path>` / `--guard`)**: Tracks location-agnostic fingerprints of previously killed mutants and fails if test changes drop protection on any guarded mutant, even when surrounding line numbers shift.
+- **HEAD Run Stamp (`--stamp` & `stamp --require`)**: Writes `.git/mutaprobe-stamp.json` bound to the `HEAD` commit SHA and clean worktree digest so CI or pre-push checks can verify an unskipped passing `HEAD` run (enforced automatically by `action.yml`).
+- **Per-Scope Score Thresholds (`.mutaprobe.json`)**: Enforce stricter Test Truth Score minimums on critical modules (up to 200 rules):
+  ```json
+  {
+    "scopes": [
+      { "include": "src/auth/**", "minScore": 90 },
+      { "include": "src/billing/*.ts", "minScore": 80 }
+    ]
+  }
+  ```
+- **Kill Confirmation, Diff-Coverage Gate & Harness Integrity (`VOID`)**: Re-runs killed mutants to flag non-deterministic `FLAKY_KILL` results (`--no-confirm-kills` to skip), fails fast when changed executable lines have zero test hits (`NO_COVERAGE`), and runs a harmless control mutant so harness failures without active mutations emit `VOID` (exit `5`) instead of a false pass.
+- **Single-File HTML Report (`--format html`)**: Renders a self-contained HTML survivor and theater report for local inspection or CI artifacts.
+
+---
+
 ## What It Checks (Zero-Noise Tiering)
 
 ### Static Test-Theater Audit (`<100ms`, TS/JS & Python)
@@ -168,10 +190,15 @@ Posts and updates a single sticky `<!-- mutaprobe-report -->` PR comment with **
 - `SWALLOWED_ERROR_IN_TEST` (`CRITICAL`) — empty or console/print-only `catch {}` / `except: pass` block inside a test swallows thrown errors
 - `TEST_SKIPPED_OR_FOCUSED` (`CRITICAL`) — newly added `.skip`, `.only`, `.todo`, `xit`, `fit`, `@pytest.mark.skip`, `@unittest.skip`
 - `TAUTOLOGY_ASSERTION` (`CRITICAL`) — `expect(true).toBe(true)`, `expect(x).toEqual(x)`, `assert True`, `assert x == x`
+- `TEST_NODE_REMOVED_IN_DIFF` (`CRITICAL`) — test case or test file deleted in the diff
+- `TIMEOUT_WIDENED_IN_DIFF` (`CRITICAL`) — diff increased a test timeout (`vi.setTimeout`, `jest.setTimeout`, per-test timeout, `@pytest.mark.timeout`)
+- `RETRY_ADDED_IN_DIFF` (`CRITICAL`) — diff added or raised retries (`{ retry: n }`, `jest.retryTimes`, `@pytest.mark.flaky`)
+- `XFAIL_ADDED_IN_DIFF` (`CRITICAL`) — diff marked a test as an expected failure (`test.fails`, `it.failing`, `@pytest.mark.xfail`, `@unittest.expectedFailure`)
 - `WEAK_ASSERTION_ONLY` (`HIGH`) — test only checks `toBeDefined` / `toBeTruthy` / `not.toThrow` / `is not None`
 - `MOCK_ONLY_ASSERTION` (`HIGH`) — test only checks `toHaveBeenCalled*` / `assert_called*` without asserting return values or state
 - `MOCK_ECHO_ASSERTION` (`HIGH`) — test only asserts a mocked dependency returned its own hardcoded `mockReturnValue`/`mockResolvedValue` stub
 - `SNAPSHOT_ONLY_ASSERTION` (`HIGH`) — test only relies on `toMatchSnapshot*` without explicit behavioral expectations
+- `SNAPSHOT_OR_GOLDEN_UPDATED_IN_DIFF` (`HIGH`) — diff modified a snapshot or golden fixture file
 
 ### 11 High-Signal Mutant Operators (Diff-Scoped Mutant Schemata)
 Auto-prunes types, imports, comments, `console.*`/`logger.*`/`metrics.*`/`telemetry.*`, `new Error(...)` message strings, TypeScript exhaustive `never` branches, and equivalent fast-paths (`if (a === b) return 0;`, `cache.has(k)` cache hits), and auto-downgrades runtime/env feature guards (`typeof process`, `typeof window`, `process.versions.*`) and `// fast-path` annotated shortcuts from `CRITICAL` to `HIGH`. Use `// mutaprobe-ignore` / `// mutaprobe-ignore-next-line` (or `# mutaprobe-ignore-next-line` in Python) for any custom equivalent fast-path:
@@ -183,15 +210,18 @@ Auto-prunes types, imports, comments, `console.*`/`logger.*`/`metrics.*`/`teleme
 ## CLI Reference
 
 ```text
-mutaprobe [check] [--base <ref>] [--staged] [--files <path>] [--ignore <glob>] [--runner auto|vitest|node|bun|jest|python|pytest] [--max-mutants <n>] [--strict] [--format text|json|markdown|hook|sarif] [--sarif-out <path>] [--no-cache] [--baseline <path>] [--write-baseline <path>] [--ratchet] [--min-score <0..100>] [--ci]
-mutaprobe audit   [--base <ref>] [--staged] [--files <path>] [--ignore <glob>] [--strict] [--format text|json|markdown|sarif] [--sarif-out <path>]
+mutaprobe [check] [--base <ref>] [--staged] [--files <path>] [--ignore <glob>] [--runner auto|vitest|node|bun|jest|python|pytest] [--max-mutants <n>] [--strict] [--format text|json|markdown|hook|sarif|html] [--sarif-out <path>] [--no-cache] [--baseline <path>] [--write-baseline <path>] [--ratchet] [--min-score <0..100>] [--prove-red] [--guard] [--stamp] [--no-confirm-kills] [--ci]
+mutaprobe audit   [--base <ref>] [--staged] [--files <path>] [--ignore <glob>] [--strict] [--format text|json|markdown|sarif|html] [--sarif-out <path>]
+mutaprobe prove-red --base <ref> [--runner auto|vitest|node|bun|jest|python|pytest]
+mutaprobe guard   --baseline <path> [--base <ref>] [--staged] [--files <path>] [--format text|json|markdown|sarif|html]
+mutaprobe stamp   [--require]
 mutaprobe init    [--claude] [--cursor] [--codex] [--antigravity] [--copilot] [--skill] [--mcp] [--gha] [--mutate] [-g|--global] [--all]
 mutaprobe mcp
 ```
 
 Add `.mutaprobeignore` at repo root (standard glob syntax, `#` comments) to exclude CLI entrypoints or generated files from mutation checks. Killed mutants are cached incrementally in `.git/mutaprobe-cache.json` (pass `--no-cache` to bypass).
 
-Exit codes: `0` pass / no executable changes · `1` critical findings · `2` Agent Stop hook block (Claude / Antigravity) · `3` baseline tests failed · `4` config/git error.
+Exit codes: `0` pass / no executable changes · `1` critical findings · `2` Agent Stop hook block (Claude / Antigravity) · `3` baseline tests failed · `4` config/git error · `5` void (harness integrity failed).
 
 ---
 
@@ -199,6 +229,7 @@ Exit codes: `0` pass / no executable changes · `1` critical findings · `2` Age
 
 - **Mutation testing measures regression sensitivity, not requirement correctness.** If both the implementation and tests encode the same misunderstanding of a product spec, mutants will still die. Pair `mutaprobe` with spec-first review (e.g. `/grill-me` or TDD).
 - **Mutant Schemata supports Vitest 1–5 (1-boot in-process on Vitest 3+, local CLI fallback on Vitest 1–2), Node (`node:test`), Bun (`bun test`), Jest, Python (`pytest`/`unittest`), and multi-package monorepos.** Static `mutaprobe audit` works on every TS/JS and Python test runner (including Mocha, AVA, uvu, Tap, Playwright).
+- **Source vs. pre-built imports**: In-memory Mutant Schemata transforms source files imported directly by tests — if a test suite imports a pre-built `dist/` bundle instead of `src/`, source mutants will report `NO_COVERAGE`.
 
 ---
 

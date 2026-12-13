@@ -60,6 +60,26 @@ const THEATER_RULE_DESCRIPTIONS: Record<TheaterRuleId, { tier: Severity; summary
     tier: 'HIGH',
     summary: 'Test only relies on snapshot assertions without verifying explicit behavioral expectations.',
   },
+  TEST_NODE_REMOVED_IN_DIFF: {
+    tier: 'CRITICAL',
+    summary: 'Diff removed a test title that is no longer in the file.',
+  },
+  TIMEOUT_WIDENED_IN_DIFF: {
+    tier: 'CRITICAL',
+    summary: 'Diff raised a test timeout.',
+  },
+  RETRY_ADDED_IN_DIFF: {
+    tier: 'CRITICAL',
+    summary: 'Diff added a retry that can hide a failing test.',
+  },
+  SNAPSHOT_OR_GOLDEN_UPDATED_IN_DIFF: {
+    tier: 'HIGH',
+    summary: 'Diff updated a snapshot or golden file.',
+  },
+  XFAIL_ADDED_IN_DIFF: {
+    tier: 'CRITICAL',
+    summary: 'Diff marked a test as an expected failure.',
+  },
 };
 
 const MUTANT_RULE_DESCRIPTIONS: Record<MutantOperatorId, { tier: Severity; summary: string }> = {
@@ -156,7 +176,7 @@ export function formatSarif(report: CheckReport, version = readPackageVersion())
   }
 
   for (const o of report.outcomes) {
-    if (o.status !== 'SURVIVED' && o.status !== 'NO_COVERAGE') continue;
+    if (o.status !== 'SURVIVED' && o.status !== 'NO_COVERAGE' && o.status !== 'FLAKY_KILL') continue;
     const ruleId = `mutaprobe/${o.mutant.operatorId}`;
     const uri = normalizeSarifUri(o.mutant.relPath);
     const startLine = Math.max(1, o.mutant.line);
@@ -164,7 +184,12 @@ export function formatSarif(report: CheckReport, version = readPackageVersion())
     const targetHint = o.repairTarget?.suggestedTestFile
       ? ` Target test: ${o.repairTarget.suggestedTestFile}.`
       : '';
-    const statusVerb = o.status === 'NO_COVERAGE' ? 'Mutant uncovered' : 'Mutant survived';
+    const statusVerb =
+      o.status === 'NO_COVERAGE'
+        ? 'Mutant uncovered'
+        : o.status === 'FLAKY_KILL'
+          ? 'Mutant kill was flaky'
+          : 'Mutant survived';
     const text = `[${o.status}] ${statusVerb} (${compact(o.mutant.originalText)} -> ${compact(o.mutant.mutatedText)}). ${o.mutant.fixHint}${targetHint}`;
 
     results.push({

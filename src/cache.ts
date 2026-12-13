@@ -1,10 +1,10 @@
-import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { readFileNoFollow, resolveSafeGitDir, writeFileAtomicNoFollow } from './exec.js';
 import type { MutantOutcome, MutantSite, RunnerName, TestRef } from './types.js';
 
-const CACHE_SCHEMA_VERSION = '1';
+const CACHE_SCHEMA_VERSION = '3';
 const MAX_CACHE_ENTRIES = 5000;
 
 interface CachedEntry {
@@ -19,19 +19,15 @@ interface CachePayload {
 }
 
 export function resolveCachePath(cwd: string): string | null {
+  const info = resolveSafeGitDir(cwd);
+  if (!info) return null;
+  const cacheFile = path.join(info.gitDir, 'mutaprobe-cache.json');
   try {
-    const gitDir = execFileSync('git', ['rev-parse', '--git-dir'], {
-      cwd,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
-    if (!gitDir) return null;
-    const absGitDir = path.isAbsolute(gitDir) ? gitDir : path.resolve(cwd, gitDir);
-    if (!fs.existsSync(absGitDir)) return null;
-    return path.join(absGitDir, 'mutaprobe-cache.json');
+    if (fs.lstatSync(cacheFile).isSymbolicLink()) return null;
   } catch {
-    return null;
+    // does not exist yet
   }
+  return cacheFile;
 }
 
 function sha256(parts: string[]): string {
@@ -44,20 +40,25 @@ function sha256(parts: string[]): string {
 }
 
 export class MutantCache {
+  private gitDir: string | null;
   private cachePath: string | null;
   private entries = new Map<string, CachedEntry>();
   private dirty = false;
   private fileHashCache = new Map<string, string>();
 
   constructor(cwd: string, disabled = false) {
-    this.cachePath = disabled ? null : resolveCachePath(cwd);
+    const info = disabled ? null : resolveSafeGitDir(cwd);
+    this.gitDir = info?.gitDir ?? null;
+    this.cachePath = info ? path.join(info.gitDir, 'mutaprobe-cache.json') : null;
     this.load();
   }
 
   private load(): void {
-    if (!this.cachePath || !fs.existsSync(this.cachePath)) return;
+    if (!this.cachePath || !this.gitDir) return;
+    const res = readFileNoFollow(this.cachePath, this.gitDir);
+    if (!res.ok) return;
     try {
-      const raw = JSON.parse(fs.readFileSync(this.cachePath, 'utf8')) as CachePayload;
+      const raw = JSON.parse(res.content) as CachePayload;
       if (raw?.version !== CACHE_SCHEMA_VERSION || !raw.entries || typeof raw.entries !== 'object') {
         return;
       }
@@ -73,14 +74,19 @@ export class MutantCache {
           typeof v.ts === 'number' &&
           Number.isFinite(v.ts)
         ) {
-          const killedBy =
-            v.killedBy &&
-            typeof v.killedBy === 'object' &&
-            typeof v.killedBy.file === 'string' &&
-            typeof v.killedBy.name === 'string'
-              ? { file: v.killedBy.file.slice(0, 512), name: v.killedBy.name.slice(0, 512) }
-              : undefined;
-          this.entries.set(k, { status: v.status, killedBy, ts: v.ts });
+          if (
+            !v.killedBy ||
+            typeof v.killedBy !== 'object' ||
+            typeof v.killedBy.file !== 'string' ||
+            typeof v.killedBy.name !== 'string'
+          ) {
+            continue;
+          }
+          this.entries.set(k, {
+            status: v.status,
+            killedBy: { file: v.killedBy.file.slice(0, 512), name: v.killedBy.name.slice(0, 512) },
+            ts: v.ts,
+          });
           loaded += 1;
         }
       }
@@ -190,7 +196,7 @@ export class MutantCache {
   }
 
   save(): void {
-    if (!this.cachePath || !this.dirty) return;
+    if (!this.cachePath || !this.gitDir || !this.dirty) return;
     try {
       // Bound cache size by recency
       let pairs = [...this.entries.entries()];
@@ -202,10 +208,9 @@ export class MutantCache {
         version: CACHE_SCHEMA_VERSION,
         entries: Object.fromEntries(pairs),
       };
-      const tmpPath = `${this.cachePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(payload));
-      fs.renameSync(tmpPath, this.cachePath);
-      this.dirty = false;
+      if (writeFileAtomicNoFollow(this.cachePath, JSON.stringify(payload), this.gitDir)) {
+        this.dirty = false;
+      }
     } catch {
       // non-fatal cache write error
     }

@@ -639,7 +639,7 @@ describe('v0.3.0 CLI & MCP New Options', () => {
     initGitRepo(dir);
     fs.writeFileSync(
       path.join(dir, '.git', 'mutaprobe-cache.json'),
-      '{"version":"1","entries":{"__proto__":{"status":"KILLED","ts":1},"bad":{"status":"SURVIVED","ts":1},"ok":{"status":"KILLED","ts":123}}}',
+      '{"version":"3","entries":{"__proto__":{"status":"KILLED","ts":1,"killedBy":{"file":"a.ts","name":"a"}},"bad":{"status":"SURVIVED","ts":1},"ok":{"status":"KILLED","ts":123,"killedBy":{"file":"a.ts","name":"a"}}}}',
     );
     const cache = new MutantCache(dir);
     const dummyMutant = {

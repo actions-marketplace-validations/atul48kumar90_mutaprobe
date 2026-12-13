@@ -3,7 +3,15 @@ import path from 'node:path';
 import { auditTestFiles } from './audit.js';
 import { MutantCache } from './cache.js';
 import { isPythonFile, normalizePosix, sliceGitDiff } from './diff.js';
-import { buildSchemataPlan, planMutants } from './mutants.js';
+import { resolveContainedEntry } from './exec.js';
+import { diffCoverage } from './coverage-gate.js';
+import { lostFromPaired, matchShiftedSites, pairFingerprintStatus, parseFingerprint } from './guard.js';
+import { formatHtml } from './html.js';
+import { confirmKill, controlMutant, integrityVoid } from './integrity.js';
+import { buildSchemataPlan, planMutants, planMutantsForFile } from './mutants.js';
+import { runProveRed, type ProveRunner } from './prove-red.js';
+import { loadScopes, scopeScore } from './scopes.js';
+import { writeRunStamp } from './stamp.js';
 import { detectPythonTests, PythonTestAdapter } from './python.js';
 import { computeBaselineDelta, readBaselineSnapshot, writeBaselineSnapshot } from './ratchet.js';
 import {
@@ -23,7 +31,9 @@ import {
   type DiffMode,
   type ExitCode,
   type MutantOutcome,
+  type ProveRedReport,
   type RepairTarget,
+  type TestRef,
   type TheaterFinding,
 } from './types.js';
 import { VitestAdapter, type RunnerAdapter } from './vitest.js';
@@ -72,8 +82,18 @@ export { formatSarif } from './sarif.js';
 export { MutantCache, resolveCachePath } from './cache.js';
 export { readBaselineSnapshot, writeBaselineSnapshot, computeBaselineDelta } from './ratchet.js';
 export { partitionDiffByWorkspace, findNearestPackageRoot, isWorkspaceRepo, type WorkspaceGroup } from './workspace.js';
+export { CONTROL_MUTANT_ID, confirmKill, controlMutant, integrityVoid } from './integrity.js';
+export { diffCoverage, diffCoverageBlocks } from './coverage-gate.js';
+export { classifyProveCase, detectProveRunner, judgeScopedTests, runProveRed, titlesOwningAddedLines } from './prove-red.js';
+export { writeFileNoFollow } from './exec.js';
+export { mutantFingerprint, lostFingerprints, killedFingerprints } from './guard.js';
+export { loadScopes, scopeScore } from './scopes.js';
+export { readRunStamp, stampMatchesHead, writeRunStamp, headSha } from './stamp.js';
+export { formatHtml } from './html.js';
+export { jestFailedFile, parseKillerName } from './killer.js';
+export { pathMatchesPattern, isSnapshotArtifact } from './diff.js';
 
-export type ReportFormat = 'text' | 'json' | 'markdown' | 'hook' | 'sarif';
+export type ReportFormat = 'text' | 'json' | 'markdown' | 'hook' | 'sarif' | 'html';
 
 function emptySummary(): CheckReport['summary'] {
   return { killed: 0, timeout: 0, survived: 0, noCoverage: 0, inconclusive: 0, criticalBlocking: 0 };
@@ -96,6 +116,8 @@ function makeReport(
     baselineDelta?: BaselineDelta;
     workspaces?: string[];
     errorMessage?: string;
+    voidReason?: string;
+    proveRed?: ProveRedReport;
   },
 ): CheckReport {
   return {
@@ -114,6 +136,8 @@ function makeReport(
     ...(fields.baselineDelta ? { baselineDelta: fields.baselineDelta } : {}),
     ...(fields.workspaces && fields.workspaces.length > 1 ? { workspaces: fields.workspaces } : {}),
     ...(fields.errorMessage ? { errorMessage: fields.errorMessage } : {}),
+    ...(fields.voidReason ? { voidReason: fields.voidReason } : {}),
+    ...(fields.proveRed ? { proveRed: fields.proveRed } : {}),
   };
 }
 
@@ -160,7 +184,7 @@ function hasLocalRunnerConfigSync(pkgDir: string, ecosystem: 'js' | 'python'): b
 }
 
 function buildRepairTarget(outcome: MutantOutcome, repoRoot: string, groupCwd: string): RepairTarget | undefined {
-  if (outcome.status !== 'SURVIVED' && outcome.status !== 'NO_COVERAGE') return undefined;
+  if (outcome.status !== 'SURVIVED' && outcome.status !== 'NO_COVERAGE' && outcome.status !== 'FLAKY_KILL') return undefined;
 
   if (outcome.coveringTests.length > 0) {
     const firstFile = outcome.coveringTests[0].file;
@@ -213,6 +237,9 @@ function finalizeVerdict(input: {
   baselineDelta?: BaselineDelta;
   ratchet?: boolean;
   minScore?: number;
+  scopeFailed?: boolean;
+  guardFailed?: boolean;
+  coverageFailed?: boolean;
 }) {
   const summary = emptySummary();
   if (input.cacheHits && input.cacheHits > 0) summary.cacheHits = input.cacheHits;
@@ -228,6 +255,10 @@ function finalizeVerdict(input: {
       else highMutantGaps += 1;
     } else if (o.status === 'NO_COVERAGE') {
       summary.noCoverage += 1;
+      if (o.mutant.tier === 'CRITICAL') criticalMutantGaps += 1;
+      else highMutantGaps += 1;
+    } else if (o.status === 'FLAKY_KILL') {
+      summary.survived += 1;
       if (o.mutant.tier === 'CRITICAL') criticalMutantGaps += 1;
       else highMutantGaps += 1;
     } else {
@@ -253,10 +284,11 @@ function finalizeVerdict(input: {
   });
 
   const scoreBelowMin = input.minScore !== undefined && truthScore < input.minScore;
-  const failed =
+  const scoreFailed =
     input.ratchet && input.baselineDelta
       ? criticalTheater > 0 || input.baselineDelta.regressed || scoreBelowMin
       : summary.criticalBlocking > 0 || scoreBelowMin;
+  const failed = scoreFailed || Boolean(input.scopeFailed) || Boolean(input.guardFailed) || Boolean(input.coverageFailed);
 
   return {
     verdict: (failed ? 'FAIL' : 'PASS') as CheckVerdict,
@@ -305,6 +337,49 @@ export async function runCheck(
   const baselineSnapshot = options.baselinePath
     ? readBaselineSnapshot(path.resolve(options.cwd, options.baselinePath))
     : null;
+  if (options.guard && !baselineSnapshot?.killedFingerprints) {
+    return makeReport(startMs, {
+      verdict: 'CONFIG_ERROR',
+      exitCode: EXIT_CODES.CONFIG_ERROR,
+      truthScore: 0,
+      mode,
+      baseRef: options.baseRef,
+      filesScanned: 0,
+      errorMessage: options.baselinePath
+        ? `Baseline snapshot "${options.baselinePath}" has no killedFingerprints — rewrite it with --write-baseline.`
+        : '--guard requires --baseline <path> written by this version (use --write-baseline).',
+    });
+  }
+  if (options.proveRed && !options.baseRef) {
+    return makeReport(startMs, {
+      verdict: 'CONFIG_ERROR',
+      exitCode: EXIT_CODES.CONFIG_ERROR,
+      truthScore: 0,
+      mode,
+      baseRef: options.baseRef,
+      filesScanned: 0,
+      errorMessage: '--prove-red requires --base <ref>.',
+    });
+  }
+  const scopes = loadScopes(options.cwd);
+  if (!scopes.ok) {
+    return makeReport(startMs, {
+      verdict: 'CONFIG_ERROR',
+      exitCode: EXIT_CODES.CONFIG_ERROR,
+      truthScore: 0,
+      mode,
+      baseRef: options.baseRef,
+      filesScanned: 0,
+      errorMessage: scopes.error,
+    });
+  }
+
+  const stampIf = (report: CheckReport): CheckReport => {
+    if (!options.stamp || options.auditOnly || report.mode === 'files' || report.verdict === 'CONFIG_ERROR') return report;
+    const stamp = writeRunStamp(options.cwd, report);
+    return stamp ? { ...report, stamp } : report;
+  };
+
   if (options.ratchet && !baselineSnapshot) {
     return makeReport(startMs, {
       verdict: 'CONFIG_ERROR',
@@ -342,19 +417,82 @@ export async function runCheck(
     }
   }
 
+  if (!options.auditOnly && options.guard && baselineSnapshot?.killedFingerprints?.length) {
+    const guarded = spansForFingerprints(options.cwd, baselineSnapshot.killedFingerprints);
+    if (guarded.length > 0) {
+      const merged = slice.sourceFiles.map((file) => ({ ...file, addedLines: new Set(file.addedLines) }));
+      const byPath = new Map(merged.map((file) => [file.relPath, file]));
+      for (const span of guarded) {
+        const existing = byPath.get(span.relPath);
+        if (!existing) {
+          merged.push(span);
+          byPath.set(span.relPath, span);
+          continue;
+        }
+        for (const line of span.addedLines) existing.addedLines.add(line);
+      }
+      slice = { ...slice, sourceFiles: merged };
+    }
+  }
+
   const filesScanned = slice.sourceFiles.length + slice.testFiles.length;
   if (filesScanned === 0) {
-    return makeReport(startMs, {
+    if (!options.auditOnly && options.guard && baselineSnapshot?.killedFingerprints?.length) {
+      const fin = finalizeVerdict({
+        theaterFindings: [],
+        outcomes: [],
+        strict,
+        hookMode,
+        guardFailed: true,
+      });
+      return stampIf(makeReport(startMs, {
+        verdict: fin.verdict,
+        exitCode: fin.exitCode,
+        truthScore: fin.truthScore,
+        mode: slice.mode,
+        baseRef: slice.baseRef,
+        filesScanned: 0,
+        summary: fin.summary,
+        errorMessage: `Lost protection: ${baselineSnapshot.killedFingerprints.slice(0, 10).join(', ')}`,
+      }));
+    }
+    return stampIf(makeReport(startMs, {
       verdict: 'NO_EXECUTABLE_CHANGES',
       exitCode: EXIT_CODES.PASS,
       truthScore: 100,
       mode: slice.mode,
       baseRef: slice.baseRef,
       filesScanned: 0,
-    });
+    }));
   }
 
   const theaterFindings = await auditTestFiles(slice.testFiles, options.cwd);
+
+  let proveRedReport: ProveRedReport | undefined;
+  if (options.proveRed && options.baseRef) {
+    proveRedReport = await runProveRed({
+      cwd: options.cwd,
+      baseRef: options.baseRef,
+      runner: proveRunnerOf(options.runner),
+    });
+    if (!proveRedReport.ok) {
+      const fin = finalizeVerdict({ theaterFindings, outcomes: [], strict, hookMode });
+      return stampIf(
+        makeReport(startMs, {
+          verdict: 'FAIL',
+          exitCode: hookMode ? EXIT_CODES.HOOK_BLOCK : EXIT_CODES.FAIL,
+          truthScore: 0,
+          mode: slice.mode,
+          baseRef: slice.baseRef,
+          filesScanned,
+          theaterFindings,
+          summary: fin.summary,
+          proveRed: proveRedReport,
+          errorMessage: proveRedReport.error ?? 'Changed tests did not fail when the production diff was reverted.',
+        }),
+      );
+    }
+  }
 
   if (options.auditOnly || slice.sourceFiles.length === 0) {
     const preScore = computeTruthScore({
@@ -364,6 +502,9 @@ export async function runCheck(
       theaterFindings: theaterFindings.filter((f) => f.tier === 'CRITICAL').length,
     });
     const baselineDelta = computeBaselineDelta(preScore, baselineSnapshot);
+    const guardMissed = Boolean(
+      !options.auditOnly && options.guard && baselineSnapshot?.killedFingerprints?.length && slice.sourceFiles.length === 0,
+    );
     const fin = finalizeVerdict({
       theaterFindings,
       outcomes: [],
@@ -372,6 +513,7 @@ export async function runCheck(
       baselineDelta,
       ratchet: options.ratchet,
       minScore: options.minScore,
+      guardFailed: guardMissed,
     });
     const report = makeReport(startMs, {
       verdict:
@@ -386,11 +528,20 @@ export async function runCheck(
       theaterFindings,
       summary: fin.summary,
       baselineDelta,
+      ...(proveRedReport ? { proveRed: proveRedReport } : {}),
+      errorMessage: guardMissed
+        ? `Lost protection: ${baselineSnapshot!.killedFingerprints!.slice(0, 10).join(', ')}`
+        : undefined,
     });
     if (options.writeBaselinePath) {
-      writeBaselineSnapshot(path.resolve(options.cwd, options.writeBaselinePath), report);
+      writeBaselineSnapshot(
+        path.resolve(options.cwd, options.writeBaselinePath),
+        report,
+        options.cwd,
+        baselineSnapshot?.killedFingerprints,
+      );
     }
-    return report;
+    return stampIf(report);
   }
 
   const groups = partitionDiffByWorkspace(slice, options.cwd, hasLocalRunnerConfigSync).filter(
@@ -398,7 +549,11 @@ export async function runCheck(
   );
   const workspaceLabels = [...new Set(groups.map((g) => g.label))];
   const fileCache = new Map<string, string>();
-  const allMutants = await planMutants(slice.sourceFiles, { maxMutants, fileCache, cwd: options.cwd });
+  const allMutants = await planMutants(slice.sourceFiles, {
+    maxMutants: options.guard && baselineSnapshot?.killedFingerprints?.length ? 0 : maxMutants,
+    fileCache,
+    cwd: options.cwd,
+  });
   if (allMutants.length === 0) {
     const preScore = computeTruthScore({
       total: 0,
@@ -407,6 +562,9 @@ export async function runCheck(
       theaterFindings: theaterFindings.filter((f) => f.tier === 'CRITICAL').length,
     });
     const baselineDelta = computeBaselineDelta(preScore, baselineSnapshot);
+    const droppedGuard = options.guard
+      ? guardFingerprintsDropped(options.cwd, baselineSnapshot?.killedFingerprints ?? [], slice.sourceFiles)
+      : [];
     const fin = finalizeVerdict({
       theaterFindings,
       outcomes: [],
@@ -415,9 +573,11 @@ export async function runCheck(
       baselineDelta,
       ratchet: options.ratchet,
       minScore: options.minScore,
+      guardFailed: Boolean(options.guard) && droppedGuard.length > 0,
     });
     const report = makeReport(startMs, {
       verdict: fin.verdict === 'PASS' ? 'NO_EXECUTABLE_CHANGES' : fin.verdict,
+      errorMessage: droppedGuard.length > 0 ? `Lost protection: ${droppedGuard.join(', ')}` : undefined,
       exitCode: fin.exitCode,
       truthScore: fin.truthScore,
       mode: slice.mode,
@@ -426,11 +586,17 @@ export async function runCheck(
       theaterFindings,
       summary: fin.summary,
       baselineDelta,
+      ...(proveRedReport ? { proveRed: proveRedReport } : {}),
     });
     if (options.writeBaselinePath) {
-      writeBaselineSnapshot(path.resolve(options.cwd, options.writeBaselinePath), report);
+      writeBaselineSnapshot(
+        path.resolve(options.cwd, options.writeBaselinePath),
+        report,
+        options.cwd,
+        baselineSnapshot?.killedFingerprints,
+      );
     }
-    return report;
+    return stampIf(report);
   }
 
   const mutantCache = new MutantCache(options.cwd, Boolean(options.noCache));
@@ -438,6 +604,8 @@ export async function runCheck(
   const changedTestAbsPaths = slice.testFiles.map((t) => t.absPath);
   const allOutcomes: MutantOutcome[] = [];
   let totalCacheHits = 0;
+  let coveredExecutable = false;
+  const uncoveredKeys: string[] = [];
 
   for (const group of groups) {
     const groupSourcePaths = new Set(group.sourceFiles.map((s) => path.resolve(s.absPath)));
@@ -469,7 +637,7 @@ export async function runCheck(
         });
       }
       if (!baseline.ok) {
-        return makeReport(startMs, {
+        return stampIf(makeReport(startMs, {
           verdict: 'BASELINE_FAILED',
           exitCode: EXIT_CODES.BASELINE_FAILED,
           truthScore: 0,
@@ -480,7 +648,45 @@ export async function runCheck(
           theaterFindings,
           workspaces: workspaceLabels,
           errorMessage: baseline.errorMessage ?? 'Baseline tests failed before mutation.',
+        }));
+      }
+
+      const coveringAll: TestRef[] = [];
+      const seenCovering = new Set<string>();
+      for (const refs of baseline.hitMap.values()) {
+        for (const ref of refs) {
+          const key = `${ref.file}\0${ref.name}`;
+          if (seenCovering.has(key)) continue;
+          seenCovering.add(key);
+          coveringAll.push(ref);
+        }
+      }
+      const changedLines = new Map<string, Set<number>>();
+      for (const file of group.sourceFiles) changedLines.set(file.relPath, file.addedLines);
+      const coverage = diffCoverage(plan, baseline.hitMap, changedLines);
+      if (coverage.executable > coverage.uncovered.length) coveredExecutable = true;
+      else if (coverage.uncovered.length > 0) uncoveredKeys.push(...coverage.uncovered);
+
+      if (coveringAll.length > 0) {
+        const control = await adapter.runMutant(controlMutant(groupMutants[0]), coveringAll, {
+          cwd: group.cwd,
+          repoRoot: options.cwd,
         });
+        const controlVoid = integrityVoid({ control });
+        if (controlVoid.void) {
+          return stampIf(makeReport(startMs, {
+            verdict: 'VOID',
+            exitCode: EXIT_CODES.VOID,
+            truthScore: 0,
+            mode: slice.mode,
+            baseRef: slice.baseRef,
+            filesScanned,
+            mutantsGenerated: allMutants.length,
+            theaterFindings,
+            workspaces: workspaceLabels,
+            voidReason: controlVoid.reason,
+          }));
+        }
       }
 
       const toRunIndices: Array<{ idx: number; cacheKey: string | null }> = [];
@@ -510,13 +716,28 @@ export async function runCheck(
         }
       }
 
+      const confirmKills = options.confirmKills !== false;
       const executeOne = async (idx: number, cacheKey: string | null) => {
         const m = groupMutants[idx];
         const covering = baseline.hitMap.get(m.id)!;
-        const outcome = await adapter.runMutant(m, covering, { cwd: group.cwd, repoRoot: options.cwd });
-        if (outcome.status === 'SURVIVED' || outcome.status === 'NO_COVERAGE') {
+        let outcome = await adapter.runMutant(m, covering, { cwd: group.cwd, repoRoot: options.cwd });
+        if (confirmKills && (outcome.status === 'KILLED' || outcome.status === 'KILLED_TIMEOUT')) {
+          const killer = outcome.killedBy;
+          let scope = covering;
+          if (killer) {
+            if (adapter.name === 'vitest' || adapter.name === 'python') {
+              scope = killer.name !== killer.file ? [killer] : covering;
+            } else {
+              const sameFile = covering.filter((ref) => ref.file === killer.file);
+              if (sameFile.length > 0) scope = sameFile;
+            }
+          }
+          const second = await adapter.runMutant(m, scope, { cwd: group.cwd, repoRoot: options.cwd });
+          outcome = confirmKill(outcome, second);
+        }
+        if (outcome.status === 'SURVIVED' || outcome.status === 'NO_COVERAGE' || outcome.status === 'FLAKY_KILL') {
           outcome.repairTarget = buildRepairTarget(outcome, options.cwd, group.cwd);
-        } else if (cacheKey && (outcome.status === 'KILLED' || outcome.status === 'KILLED_TIMEOUT')) {
+        } else if (confirmKills && cacheKey && outcome.status === 'KILLED') {
           mutantCache.set(cacheKey, outcome);
         }
         groupOutcomes[idx] = outcome;
@@ -562,6 +783,38 @@ export async function runCheck(
   });
   const baselineDelta = computeBaselineDelta(prelimScore, baselineSnapshot);
 
+  const guardPrints = baselineSnapshot?.killedFingerprints ?? [];
+  const guardPaired =
+    options.guard && guardPrints.length > 0 ? pairFingerprintStatus(guardPrints, normalizedOutcomes) : null;
+  const guardLosses = guardPaired ? lostFromPaired(guardPrints, guardPaired) : [];
+  const guardedFiles = new Set(slice.sourceFiles.map((file) => file.relPath));
+  const guardMissedRun = guardPaired
+    ? guardPrints.filter((fp) => {
+        const parsed = parseFingerprint(fp);
+        if (!parsed) return false;
+        if (!resolveContainedSourceFile(options.cwd, parsed.file)) return true;
+        const status = guardPaired.get(fp);
+        if (status !== undefined && status !== 'missing') return false;
+        return guardedFiles.has(parsed.file);
+      })
+    : [];
+  const coverageFailed = !coveredExecutable && uncoveredKeys.length > 0;
+  const scopeErrors: string[] = [];
+  for (const rule of scopes.rules) {
+    const score = scopeScore(rule, normalizedOutcomes);
+    if (score !== null && score < rule.minScore) {
+      scopeErrors.push(`${rule.include} mutation score ${score}% is below ${rule.minScore}%.`);
+    }
+  }
+  const scopeFailed = scopeErrors.length > 0;
+  const failureMessages: string[] = [...scopeErrors];
+  if (guardLosses.length > 0 || guardMissedRun.length > 0) {
+    failureMessages.push(`Lost protection: ${[...guardLosses, ...guardMissedRun].join(', ')}`);
+  }
+  if (coverageFailed) {
+    failureMessages.push(`Changed lines have no test hits: ${uncoveredKeys.slice(0, 20).join(', ')}`);
+  }
+
   const fin = finalizeVerdict({
     theaterFindings,
     outcomes: normalizedOutcomes,
@@ -571,6 +824,9 @@ export async function runCheck(
     baselineDelta,
     ratchet: options.ratchet,
     minScore: options.minScore,
+    scopeFailed,
+    guardFailed: guardLosses.length > 0 || guardMissedRun.length > 0,
+    coverageFailed,
   });
   const report = makeReport(startMs, {
     verdict: fin.verdict,
@@ -586,13 +842,86 @@ export async function runCheck(
     summary: fin.summary,
     baselineDelta,
     workspaces: workspaceLabels,
+    proveRed: proveRedReport,
+    errorMessage: failureMessages.length > 0 ? failureMessages.join(' | ') : undefined,
   });
 
-  if (options.writeBaselinePath) {
-    writeBaselineSnapshot(path.resolve(options.cwd, options.writeBaselinePath), report);
+  if (options.writeBaselinePath && report.verdict !== 'VOID') {
+    writeBaselineSnapshot(
+      path.resolve(options.cwd, options.writeBaselinePath),
+      report,
+      options.cwd,
+      baselineSnapshot?.killedFingerprints,
+    );
   }
 
-  return report;
+  return stampIf(report);
+}
+
+function resolveContainedSourceFile(cwd: string, relPath: string): string | null {
+  const abs = resolveContainedEntry(cwd, relPath);
+  if (!abs) return null;
+  try {
+    const stat = fs.lstatSync(abs);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    return abs;
+  } catch {
+    return null;
+  }
+}
+
+function guardFingerprintsDropped(
+  cwd: string,
+  fingerprints: string[],
+  sourceFiles: Array<{ relPath: string; addedLines: Set<number> }>,
+): string[] {
+  return fingerprints.filter((fp) => {
+    const parsed = parseFingerprint(fp);
+    if (!parsed) return false;
+    if (!resolveContainedSourceFile(cwd, parsed.file)) return true;
+    const planned = sourceFiles.find((file) => file.relPath === parsed.file);
+    return Boolean(planned?.addedLines.has(parsed.line));
+  });
+}
+
+function spansForFingerprints(
+  cwd: string,
+  fingerprints: string[],
+): import('./types.js').FileDiffSpan[] {
+  const byFile = new Map<string, Array<{ line: number; column: number; operator: string; hash?: string }>>();
+  for (const fp of fingerprints) {
+    const parsed = parseFingerprint(fp);
+    if (!parsed) continue;
+    const list = byFile.get(parsed.file) ?? [];
+    list.push({ line: parsed.line, column: parsed.column, operator: parsed.operator, hash: parsed.hash });
+    byFile.set(parsed.file, list);
+  }
+  const spans: import('./types.js').FileDiffSpan[] = [];
+  for (const [relPath, entries] of byFile) {
+    const absPath = resolveContainedSourceFile(cwd, relPath);
+    if (!absPath) continue;
+    const addedLines = new Set<number>();
+    if (entries.some((e) => Boolean(e.hash))) {
+      const content = fs.readFileSync(absPath, 'utf8');
+      const lineCount = content.split(/\r?\n/).length;
+      const allLines = new Set<number>();
+      for (let i = 1; i <= lineCount; i++) allLines.add(i);
+      const sites = planMutantsForFile({ absPath, relPath, content, addedLines: allLines, cwd });
+      for (const matchedLine of matchShiftedSites(entries, sites)) {
+        addedLines.add(matchedLine);
+      }
+    } else {
+      for (const e of entries) addedLines.add(e.line);
+    }
+    spans.push({ absPath, relPath, isTest: false, addedLines, removedLines: [] });
+  }
+  return spans;
+}
+
+function proveRunnerOf(runner: CheckOptions['runner']): ProveRunner | undefined {
+  if (!runner || runner === 'auto') return undefined;
+  if (runner === 'python' || runner === 'pytest') return 'pytest';
+  return runner;
 }
 
 function compactText(text: string, maxLen = 100): string {
@@ -613,8 +942,26 @@ function formatDeltaSuffix(delta?: BaselineDelta): string {
 export function formatReport(report: CheckReport, format: ReportFormat): string {
   if (format === 'json') return JSON.stringify(report, null, 2);
   if (format === 'sarif') return formatSarif(report);
+  if (format === 'html') return formatHtml(report);
+  if (report.verdict === 'VOID') {
+    const reason = report.voidReason ?? 'harness integrity failed';
+    if (format === 'markdown') {
+      return [
+        '<!-- mutaprobe-report -->',
+        '## ❌ mutaprobe — VOID (score withheld)',
+        '',
+        `**Verdict:** \`VOID\` · **Mode:** \`${report.mode}\`${report.baseRef ? ` (\`${report.baseRef}\`)` : ''} · **Files:** ${report.filesScanned} · **Time:** ${report.elapsedMs}ms`,
+        '',
+        `> **Void Reason:** ${compactText(reason.replace(/`/g, "'"), 300)}`,
+      ].join('\n');
+    }
+    if (format === 'hook') {
+      return `[mutaprobe] VOID (${reason})`;
+    }
+    return `mutaprobe VOID  ${reason}`;
+  }
 
-  const gaps = report.outcomes.filter((o) => o.status === 'SURVIVED' || o.status === 'NO_COVERAGE');
+  const gaps = report.outcomes.filter((o) => o.status === 'SURVIVED' || o.status === 'NO_COVERAGE' || o.status === 'FLAKY_KILL');
   const deltaStr = formatDeltaSuffix(report.baselineDelta);
   const cacheStr = report.summary.cacheHits ? `  cached=${report.summary.cacheHits}` : '';
 
