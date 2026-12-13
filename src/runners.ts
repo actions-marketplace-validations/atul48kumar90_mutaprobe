@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { isIgnoredPath, isPythonFile, isTestFile, loadIgnorePatterns, normalizePosix } from './diff.js';
 import { mapWithConcurrency, spawnWithTimeout } from './exec.js';
+import { CONTROL_MUTANT_ID } from './integrity.js';
+import { escapeRegExp, jestFailedFile, parseKillerName, sharedTestName } from './killer.js';
 import { detectPythonTests, PythonTestAdapter } from './python.js';
 import type {
   BaselineResult,
@@ -35,6 +37,8 @@ const SKIP_DIRS = new Set([
 const RUNNABLE_TEST_NAME_RE = /([._](test|spec|e2e|integration)|_(test|spec)_)\.[cm]?[jt]sx?$/i;
 const JEST_TEST_FILE_RE = /(^|\/)__tests__\/.*\.[cm]?[jt]sx?$|([._](test|spec))(\.[cm]?[jt]sx?)$/i;
 const JEST_CONFIGS = ['jest.config.cjs', 'jest.config.js', 'jest.config.mjs', 'jest.config.ts', 'jest.config.json'];
+const NO_TESTS_RE =
+  /(?:^|\n)\s*(?:No tests found|Ran 0 tests|0 tests ran|Tests:\s+0 total|Your test suite must contain at least one test\b|.*matched 0 tests\b)/i;
 const DEFAULT_CONCURRENCY = Math.max(1, Math.min(4, os.cpus().length || 2));
 
 function safeTestArg(testFile: string): string {
@@ -231,7 +235,7 @@ abstract class SubprocessSchemataAdapter implements RunnerAdapter {
     return files;
   }
   protected abstract prepareRuntime(plan: SchemataPlan, cwd: string, tmpDir: string, repoRoot?: string): Promise<void>;
-  protected abstract buildCommand(testFile: string, options: { bail: boolean }): {
+  protected abstract buildCommand(testFile: string, options: { bail: boolean; testName?: string }): {
     command: string;
     args: string[];
     env?: Record<string, string | undefined>;
@@ -323,10 +327,11 @@ abstract class SubprocessSchemataAdapter implements RunnerAdapter {
     const minTimeout = options.minTimeoutMs ?? 2_000;
     const hitLimit = String(Math.max(50000, this.maxBaselineHits * 5));
 
+    const testName = sharedTestName(coveringTests);
     for (const relFile of uniqueFiles) {
       const baseMs = this.baselineFileDurations.get(relFile) ?? 250;
       const timeoutMs = Math.max(minTimeout, Math.ceil(baseMs * multiplier));
-      const spec = this.buildCommand(relFile, { bail: true });
+      const spec = this.buildCommand(relFile, { bail: true, testName });
       const res = await spawnWithTimeout({
         command: spec.command,
         args: spec.args,
@@ -334,12 +339,24 @@ abstract class SubprocessSchemataAdapter implements RunnerAdapter {
         env: { ...spec.env, MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '', MUTAPROBE_HIT_LIMIT: hitLimit },
         timeoutMs,
       });
+      const output = `${res.stdout}\n${res.stderr}`;
+      const killer = parseKillerName(this.name === 'jest' ? 'jest' : this.name, output) ?? relFile;
+      const noTests = NO_TESTS_RE.test(output);
 
-      if (res.timedOut || /__MP_HIT_LIMIT__/.test(res.stderr + res.stdout)) {
+      if (noTests && (res.exitCode === 0 ? mutant.id === CONTROL_MUTANT_ID : killer === relFile)) {
+        return {
+          mutant,
+          status: 'INCONCLUSIVE',
+          coveringTests,
+          durationMs: Math.round(performance.now() - start),
+        };
+      }
+
+      if (res.timedOut || (res.exitCode !== 0 && /__MP_HIT_LIMIT__/.test(output))) {
         return {
           mutant,
           status: 'KILLED_TIMEOUT',
-          killedBy: { file: relFile, name: relFile },
+          killedBy: { file: relFile, name: killer },
           coveringTests,
           durationMs: Math.round(performance.now() - start),
         };
@@ -349,7 +366,7 @@ abstract class SubprocessSchemataAdapter implements RunnerAdapter {
         return {
           mutant,
           status: 'KILLED',
-          killedBy: { file: relFile, name: relFile },
+          killedBy: { file: relFile, name: killer },
           coveringTests,
           durationMs: Math.round(performance.now() - start),
         };
@@ -485,11 +502,8 @@ register(pathToFileURL(${JSON.stringify(loaderPath)}).href);
     this.preloadUrl = pathToFileURL(preloadPath).href;
   }
 
-  protected buildCommand(testFile: string): { command: string; args: string[] } {
-    return {
-      command: process.execPath,
-      args: ['--import', this.preloadUrl, '--test', safeTestArg(testFile)],
-    };
+  protected buildCommand(testFile: string, _options: { bail: boolean; testName?: string }): { command: string; args: string[] } {
+    return { command: process.execPath, args: ['--import', this.preloadUrl, '--test', safeTestArg(testFile)] };
   }
 }
 
@@ -541,7 +555,7 @@ plugin({
     );
   }
 
-  protected buildCommand(testFile: string, options: { bail: boolean }): { command: string; args: string[] } {
+  protected buildCommand(testFile: string, options: { bail: boolean; testName?: string }): { command: string; args: string[] } {
     const args = ['test', '--preload', this.preloadPath];
     if (options.bail) args.push('--bail=1');
     args.push(safeTestArg(testFile));
@@ -686,7 +700,7 @@ module.exports = {
     );
   }
 
-  protected buildCommand(testFile: string, options: { bail: boolean }): { command: string; args: string[] } {
+  protected buildCommand(testFile: string, options: { bail: boolean; testName?: string }): { command: string; args: string[] } {
     const args = [
       ...this.jestCli.prefixArgs,
       '--config',
@@ -697,6 +711,7 @@ module.exports = {
       '--runTestsByPath',
     ];
     if (options.bail) args.push('--bail');
+    if (options.testName) args.push('-t', escapeRegExp(options.testName));
     args.push(safeTestArg(testFile));
     return { command: this.jestCli.command, args };
   }
@@ -737,11 +752,25 @@ module.exports = {
       env: { MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '', MUTAPROBE_HIT_LIMIT: hitLimit },
       timeoutMs,
     });
-    if (res.timedOut || /__MP_HIT_LIMIT__/.test(res.stderr + res.stdout)) {
+    const output = `${res.stdout}\n${res.stderr}`;
+    const failedFile = jestFailedFile(output, uniqueFiles);
+    const parsedName = parseKillerName('jest', output);
+    const file = failedFile ?? uniqueFiles[0];
+    const name = failedFile ? (parsedName ?? file) : file;
+    const noTests = NO_TESTS_RE.test(output);
+    if (noTests && (res.exitCode === 0 ? mutant.id === CONTROL_MUTANT_ID : !failedFile && !parsedName)) {
+      return {
+        mutant,
+        status: 'INCONCLUSIVE',
+        coveringTests,
+        durationMs: Math.round(performance.now() - start),
+      };
+    }
+    if (res.timedOut || (res.exitCode !== 0 && /__MP_HIT_LIMIT__/.test(output))) {
       return {
         mutant,
         status: 'KILLED_TIMEOUT',
-        killedBy: { file: uniqueFiles[0], name: uniqueFiles[0] },
+        killedBy: { file, name },
         coveringTests,
         durationMs: Math.round(performance.now() - start),
       };
@@ -750,7 +779,7 @@ module.exports = {
       return {
         mutant,
         status: 'KILLED',
-        killedBy: { file: uniqueFiles[0], name: uniqueFiles[0] },
+        killedBy: { file, name },
         coveringTests,
         durationMs: Math.round(performance.now() - start),
       };

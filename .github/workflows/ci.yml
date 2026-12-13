@@ -25,3 +25,50 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm audit --audit-level=moderate
+
+  pytest-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci
+      - run: npm run build
+      - run: python -m pip install pytest
+      - name: Verify live pytest mutation check and prove-red
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const os = require("node:os");
+            const path = require("node:path");
+            const { execFileSync, spawnSync } = require("node:child_process");
+            const cli = path.resolve("dist/cli.js");
+            const repo = fs.mkdtempSync(path.join(os.tmpdir(), "mp-pytest-ci-"));
+            try {
+              const git = (args) => execFileSync("git", args, { cwd: repo, stdio: "pipe" });
+              fs.writeFileSync(path.join(repo, "calc.py"), "def clamp(n):\n    return n\n");
+              fs.writeFileSync(path.join(repo, "test_calc.py"), "from calc import clamp\n\ndef test_pos():\n    assert clamp(3) == 3\n");
+              git(["init", "-q"]);
+              git(["config", "user.email", "ci@example.com"]);
+              git(["config", "user.name", "CI"]);
+              git(["add", "."]);
+              git(["commit", "-q", "-m", "base"]);
+              fs.writeFileSync(path.join(repo, "calc.py"), "def clamp(n):\n    if n < 0:\n        return 0\n    return n\n");
+              fs.writeFileSync(path.join(repo, "test_calc.py"), "from calc import clamp\n\ndef test_pos():\n    assert clamp(3) == 3\n\ndef test_neg():\n    assert clamp(-5) == 0\n");
+              git(["add", "."]);
+              git(["commit", "-q", "-m", "clamp"]);
+              const res = spawnSync(process.execPath, [cli, "check", "--base", "HEAD~1", "--runner", "pytest", "--prove-red", "--max-mutants", "0", "--format", "json"], { cwd: repo, encoding: "utf8" });
+              console.log(res.stdout || res.stderr);
+              const parsed = JSON.parse(res.stdout);
+              if (res.status !== 0 || parsed.verdict !== "PASS" || !parsed.proveRed?.ok || parsed.summary.killed < 1) {
+                throw new Error("pytest e2e verification failed: status=" + res.status);
+              }
+            } finally {
+              fs.rmSync(repo, { recursive: true, force: true });
+            }
+          '

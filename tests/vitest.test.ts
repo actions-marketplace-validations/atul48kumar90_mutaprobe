@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildSchemataPlan,
+  CONTROL_MUTANT_ID,
   EXIT_CODES,
   formatReport,
   planMutantsForFile,
@@ -134,7 +135,8 @@ describe('VitestAdapter & orchestrator', () => {
       }),
       runMutant: async (mutant, coveringTests) => ({
         mutant,
-        status: mutant.tier === 'CRITICAL' ? 'KILLED' : 'SURVIVED',
+        status: mutant.id === CONTROL_MUTANT_ID ? 'SURVIVED' : mutant.tier === 'CRITICAL' ? 'KILLED' : 'SURVIVED',
+        killedBy: mutant.id === CONTROL_MUTANT_ID ? undefined : { file: 't.ts', name: 't' },
         coveringTests,
         durationMs: 5,
       }),

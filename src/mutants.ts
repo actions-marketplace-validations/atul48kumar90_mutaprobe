@@ -636,6 +636,34 @@ interface SpanGroup {
   mutants: MutantSite[];
 }
 
+function collectAsiHazardStarts(relPath: string, content: string, exprStarts: Set<number>): Set<number> {
+  const hazards = new Set<number>();
+  if (exprStarts.size === 0) return hazards;
+  const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
+  function walk(node: ts.Node): void {
+    if (
+      ts.isSourceFile(node) ||
+      ts.isBlock(node) ||
+      ts.isCaseClause(node) ||
+      ts.isDefaultClause(node) ||
+      ts.isModuleBlock(node)
+    ) {
+      for (let i = 1; i < node.statements.length; i++) {
+        const st = node.statements[i];
+        if (ts.isExpressionStatement(st)) {
+          const pos = st.getStart(sf);
+          if (exprStarts.has(pos)) {
+            hazards.add(pos);
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, walk);
+  }
+  walk(sf);
+  return hazards;
+}
+
 export function emitSchemataForFile(
   absPath: string,
   relPath: string,
@@ -671,6 +699,13 @@ export function emitSchemataForFile(
     if (a.start !== b.start) return a.start - b.start;
     return a.kind === 'stmt' ? -1 : 1;
   });
+
+  const exprStarts = new Set(groups.filter((g) => g.kind === 'expr').map((g) => g.start));
+  const asiHazards = collectAsiHazardStarts(relPath, content, exprStarts);
+  for (const pos of asiHazards) {
+    // Prevent JS ASI from parsing wrapped `((__MP_H__(...)))` after a semicolon-less previous statement as a call
+    s.appendLeft(pos, ';');
+  }
 
   for (const group of groups) {
     const hitCalls = group.mutants.map((m) => `__MP_H__(${m.id})`).join(',');

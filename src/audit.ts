@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
-import { isPythonFile } from './diff.js';
+import { isPythonFile, isSnapshotArtifact } from './diff.js';
+import { controlFacts, type ControlFact } from './facts.js';
 import { auditPythonTestFile } from './python.js';
 import type { FileDiffSpan, TheaterFinding } from './types.js';
 
@@ -13,10 +14,37 @@ const WEAK_MATCHERS = new Set([
   'toBeDefined',
   'toBeTruthy',
   'toBeFalsy',
-  'toBeUndefined',
-  'toBeNull',
   'toBeInstanceOf',
 ]);
+const EXPECT_METHODS = new Set(['soft', 'element', 'poll']);
+const CLEANUP_CALL_NAMES = new Set([
+  'unlink',
+  'unlinkSync',
+  'rm',
+  'rmSync',
+  'rmdir',
+  'rmdirSync',
+  'remove',
+  'removeSync',
+  'deleteFile',
+]);
+
+function isCleanupOnlyTry(tryStmt: ts.TryStatement): boolean {
+  const stmts = tryStmt.tryBlock.statements;
+  if (stmts.length === 0) return false;
+  return stmts.every((st) => {
+    if (!ts.isExpressionStatement(st)) return false;
+    let expr: ts.Expression = st.expression;
+    if (ts.isAwaitExpression(expr)) expr = expr.expression;
+    if (!ts.isCallExpression(expr)) return false;
+    const name = ts.isIdentifier(expr.expression)
+      ? expr.expression.text
+      : ts.isPropertyAccessExpression(expr.expression)
+        ? expr.expression.name.text
+        : '';
+    return CLEANUP_CALL_NAMES.has(name);
+  });
+}
 const MOCK_ONLY_MATCHERS = new Set([
   'toHaveBeenCalled',
   'toHaveBeenCalledTimes',
@@ -40,9 +68,9 @@ const MOCK_STUB_METHODS = new Set([
   'mockResolvedValueOnce',
 ]);
 const STRONG_ASSERT_LINE_RE =
-  /\.(toBe|toEqual|toStrictEqual|toMatchObject|toContain|toContainEqual|toHaveLength|toMatch|toBeGreaterThan|toBeGreaterThanOrEqual|toBeLessThan|toBeLessThanOrEqual|toBeCloseTo|toHaveProperty)\s*\(|\.(toThrow|toThrowError)\s*\(\s*[^)\s]|\bassert\.(strictEqual|deepStrictEqual|deepEqual|equal|match|throws|rejects)\s*\(/g;
+  /\.(toBe|toEqual|toStrictEqual|toMatchObject|toContain|toContainEqual|toHaveLength|toMatch|toBeGreaterThan|toBeGreaterThanOrEqual|toBeLessThan|toBeLessThanOrEqual|toBeCloseTo|toHaveProperty|toBeUndefined|toBeNull)\s*\(|\.(toThrow|toThrowError)\s*\(\s*[^)\s]|\bassert\.(strictEqual|deepStrictEqual|deepEqual|equal|match|throws|rejects)\s*\(/g;
 const WEAK_ASSERT_LINE_RE =
-  /\.(toBeDefined|toBeTruthy|toBeFalsy|toBeUndefined|toBeNull)\s*\(\s*\)|\.not\.toThrow\s*\(\s*\)|(?<!\.not)\.toThrow\s*\(\s*\)/g;
+  /\.(toBeDefined|toBeTruthy|toBeFalsy)\s*\(\s*\)|\.not\.toThrow\s*\(\s*\)|(?<!\.not)\.toThrow\s*\(\s*\)/g;
 const HELPER_ASSERT_RE = /^(assert|expect|verify|check)/i;
 const ASSERT_LINE_RE = /\b(expect\s*\(|assert\s*[.(]|expectTypeOf\s*\()/g;
 const COMMENTED_ASSERT_RE = /^\s*(\/\/|\/\*)\s*(await\s+)?(expect\s*\(|assert\s*[.(])/;
@@ -127,7 +155,7 @@ function parseExpectChain(sf: ts.SourceFile, call: ts.CallExpression): ExpectCal
       (ts.isPropertyAccessExpression(curr.expression) &&
         ts.isIdentifier(curr.expression.expression) &&
         curr.expression.expression.text === 'expect' &&
-        curr.expression.name.text === 'soft'))
+        EXPECT_METHODS.has(curr.expression.name.text)))
   ) {
     return {
       line: getLine(sf, call.getStart(sf)),
@@ -153,6 +181,7 @@ export function auditTestFile(file: {
     return auditPythonTestFile(file);
   }
   const findings: TheaterFinding[] = [];
+  applyControlPlaneCensus(findings, relPath, content, addedLines, removedLines);
   const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
   const testSubjectStem = normalizeModuleStem(relPath);
 
@@ -286,7 +315,8 @@ export function auditTestFile(file: {
               ts.isIdentifier(st.expression.expression.expression) &&
               st.expression.expression.expression.text === 'console',
           );
-        if (isEmptyOrLogOnly && rangeTouchesAddedLines(sf, node, addedLines)) {
+        const isCleanupTry = ts.isTryStatement(node.parent) && isCleanupOnlyTry(node.parent);
+        if (isEmptyOrLogOnly && !isCleanupTry && rangeTouchesAddedLines(sf, node, addedLines)) {
           findings.push({
             ruleId: 'SWALLOWED_ERROR_IN_TEST',
             tier: 'CRITICAL',
@@ -522,8 +552,11 @@ export function auditTestFile(file: {
         node.arguments.length >= 2 &&
         rangeTouchesAddedLines(sf, node, addedLines)
       ) {
-        const cb = node.arguments[1];
-        if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+        const cb = [node.arguments[1], node.arguments[2]].find(
+          (arg): arg is ts.ArrowFunction | ts.FunctionExpression =>
+            Boolean(arg && (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg))),
+        );
+        if (cb) {
           inspectTestCallback(cb, line);
           return;
         }
@@ -539,9 +572,176 @@ export function auditTestFile(file: {
   return findings;
 }
 
+function numbersGrew(removed: number[], added: number[]): boolean {
+  if (added.length === 0 || removed.length === 0) return false;
+  const rem = [...removed].sort((a, b) => a - b);
+  const add = [...added].sort((a, b) => a - b);
+  const ceiling = rem[rem.length - 1];
+  for (let i = 0; i < add.length; i++) {
+    if (i < rem.length) {
+      if (add[i] > rem[i]) return true;
+      continue;
+    }
+    if (add[i] > ceiling) return true;
+  }
+  return false;
+}
+
+function applyControlPlaneCensus(
+  findings: TheaterFinding[],
+  relPath: string,
+  content: string,
+  addedLines: Set<number>,
+  removedLines: string[],
+): void {
+  const present = controlFacts(content, relPath);
+  const removed = controlFacts(removedLines.join('\n'), relPath);
+  const contentLineCount = Math.max(1, content.split(/\r?\n/).length);
+  const fallbackLine = addedLines.size > 0 ? Math.min(Math.min(...addedLines), contentLineCount) : 1;
+  const normalizeTestRoot = (root: string): string =>
+    root === 'describe' || root === 'fdescribe' || root === 'xdescribe' ? 'describe' : 'test';
+
+  const testsOf = (facts: ControlFact[]) =>
+    facts.filter((fact): fact is Extract<ControlFact, { kind: 'test' }> => fact.kind === 'test');
+  const presentActiveTests = testsOf(present).filter((item) => !item.skipped);
+  for (const fact of testsOf(removed)) {
+    if (fact.failing || fact.skipped) continue;
+    const normRoot = normalizeTestRoot(fact.root);
+    if (presentActiveTests.some((item) => normalizeTestRoot(item.root) === normRoot && item.name === fact.name)) {
+      continue;
+    }
+    findings.push({
+      ruleId: 'TEST_NODE_REMOVED_IN_DIFF',
+      tier: 'CRITICAL',
+      file: relPath,
+      line: fallbackLine,
+      message: `Test "${fact.name}" was removed from the diff.`,
+    });
+  }
+
+  type TimeoutFact = Extract<ControlFact, { kind: 'timeout' }>;
+  const timeouts = (facts: ControlFact[], onlyAdded: boolean): TimeoutFact[] =>
+    facts.filter((fact): fact is TimeoutFact => fact.kind === 'timeout' && (!onlyAdded || addedLines.has(fact.line)));
+  const addedTimeouts = timeouts(present, true);
+  const removedTimeouts = timeouts(removed, false);
+
+  const groupTimeouts = (facts: TimeoutFact[], named: boolean): Map<string, TimeoutFact[]> => {
+    const map = new Map<string, TimeoutFact[]>();
+    for (const fact of facts) {
+      if (Boolean(fact.testName) !== named) continue;
+      const calleeKey =
+        named && (fact.callee === 'it.timeout' || fact.callee === 'test.timeout') ? 'test.timeout' : fact.callee;
+      const key = named ? `${calleeKey}\0${fact.testName}` : fact.callee;
+      const list = map.get(key) ?? [];
+      list.push(fact);
+      map.set(key, list);
+    }
+    return map;
+  };
+
+  const checkTimeoutGroups = (addedGroups: Map<string, TimeoutFact[]>, removedGroups: Map<string, TimeoutFact[]>): boolean => {
+    for (const [key, addedGroup] of addedGroups) {
+      const removedGroup = removedGroups.get(key);
+      if (!removedGroup || removedGroup.length === 0) continue;
+      const addedNums = addedGroup.map((f) => f.ms).filter((v): v is number => v !== null);
+      const removedNums = removedGroup.map((f) => f.ms).filter((v): v is number => v !== null);
+      if (numbersGrew(removedNums, addedNums)) {
+        const maxFact = addedGroup.reduce((best, cur) =>
+          cur.ms !== null && (best.ms === null || cur.ms > best.ms) ? cur : best,
+        );
+        findings.push({
+          ruleId: 'TIMEOUT_WIDENED_IN_DIFF',
+          tier: 'CRITICAL',
+          file: relPath,
+          line: maxFact.line,
+          message: `${maxFact.callee} timeout increased from ${Math.max(0, ...removedNums)} to ${Math.max(...addedNums)}.`,
+        });
+        return true;
+      }
+      const unknown = addedGroup.find(
+        (fact) => fact.ms === null && !removedGroup.some((old) => old.text === fact.text),
+      );
+      if (unknown) {
+        findings.push({
+          ruleId: 'TIMEOUT_WIDENED_IN_DIFF',
+          tier: 'CRITICAL',
+          file: relPath,
+          line: unknown.line,
+          message: 'A timeout in the diff can no longer be shown to be the same number.',
+        });
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const namedFlagged = checkTimeoutGroups(groupTimeouts(addedTimeouts, true), groupTimeouts(removedTimeouts, true));
+  if (!namedFlagged) {
+    checkTimeoutGroups(groupTimeouts(addedTimeouts, false), groupTimeouts(removedTimeouts, false));
+  }
+
+  type RetryFact = Extract<ControlFact, { kind: 'retry' }>;
+  const retries = (facts: ControlFact[], onlyAdded: boolean): RetryFact[] =>
+    facts.filter((fact): fact is RetryFact => fact.kind === 'retry' && (!onlyAdded || addedLines.has(fact.line)));
+  const addedRetryFacts = retries(present, true);
+  const addedRetries = addedRetryFacts.map((fact) => fact.count ?? 1);
+  const removedRetries = retries(removed, false).map((fact) => fact.count ?? 1);
+  if (addedRetries.length > removedRetries.length || numbersGrew(removedRetries, addedRetries)) {
+    findings.push({
+      ruleId: 'RETRY_ADDED_IN_DIFF',
+      tier: 'CRITICAL',
+      file: relPath,
+      line: addedRetryFacts[0]?.line ?? fallbackLine,
+      message: 'Diff added a retry, which can hide a failing assertion.',
+    });
+  }
+
+  const failingFacts = (facts: ControlFact[], onlyAdded: boolean) =>
+    facts.filter(
+      (fact): fact is Extract<ControlFact, { kind: 'test' }> =>
+        fact.kind === 'test' && fact.failing && (!onlyAdded || addedLines.has(fact.line)),
+    );
+  const removedFailing = failingFacts(removed, false).map((fact) => fact.name);
+  const movedFact = failingFacts(present, true).find((fact) => {
+    const at = removedFailing.indexOf(fact.name);
+    if (at < 0) return true;
+    removedFailing.splice(at, 1);
+    return false;
+  });
+  if (movedFact) {
+    findings.push({
+      ruleId: 'XFAIL_ADDED_IN_DIFF',
+      tier: 'CRITICAL',
+      file: relPath,
+      line: movedFact.line,
+      message: 'Diff marked a test as an expected failure.',
+    });
+  }
+}
+
 export async function auditTestFiles(spans: FileDiffSpan[], cwd?: string): Promise<TheaterFinding[]> {
   const all: TheaterFinding[] = [];
   for (const span of spans) {
+    if (isSnapshotArtifact(span.relPath)) {
+      all.push({
+        ruleId: 'SNAPSHOT_OR_GOLDEN_UPDATED_IN_DIFF',
+        tier: 'HIGH',
+        file: span.relPath,
+        line: 1,
+        message: 'Snapshot or golden file changed in the diff.',
+      });
+      continue;
+    }
+    if (!fs.existsSync(span.absPath) && span.isTest) {
+      all.push({
+        ruleId: 'TEST_NODE_REMOVED_IN_DIFF',
+        tier: 'CRITICAL',
+        file: span.relPath,
+        line: 1,
+        message: `Test file ${span.relPath} was deleted.`,
+      });
+      continue;
+    }
     if (!fs.existsSync(span.absPath)) continue;
     const content = fs.readFileSync(span.absPath, 'utf8');
     all.push(

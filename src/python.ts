@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isIgnoredPath, isTestFile, loadIgnorePatterns, normalizePosix } from './diff.js';
+import { CONTROL_MUTANT_ID } from './integrity.js';
+import { parseKillerName, sharedTestName } from './killer.js';
 import { mapWithConcurrency, spawnWithTimeout } from './exec.js';
 import type {
   BaselineResult,
@@ -35,16 +37,39 @@ const PY_SKIP_DIRS = new Set([
 
 let cachedPythonBin: string | null | undefined;
 
-export function resolvePythonBin(cwd?: string): string | null {
+export function resolvePythonBin(cwd?: string, stopAt?: string): string | null {
   if (cwd) {
-    for (const rel of [
-      path.join('.venv', 'bin', 'python'),
-      path.join('venv', 'bin', 'python'),
-      path.join('.venv', 'Scripts', 'python.exe'),
-      path.join('venv', 'Scripts', 'python.exe'),
-    ]) {
-      const p = path.join(cwd, rel);
-      if (fs.existsSync(p)) return p;
+    let cur = path.resolve(cwd);
+    const stop = stopAt ? path.resolve(stopAt) : cur;
+    let realStop = stop;
+    try {
+      realStop = fs.realpathSync(stop);
+    } catch {
+      // fall back to resolved stop path
+    }
+    while (true) {
+      for (const rel of [
+        path.join('.venv', 'bin', 'python'),
+        path.join('venv', 'bin', 'python'),
+        path.join('.venv', 'Scripts', 'python.exe'),
+        path.join('venv', 'Scripts', 'python.exe'),
+      ]) {
+        const p = path.join(cur, rel);
+        if (fs.existsSync(p)) return p;
+      }
+      if (!stopAt) break;
+      let realCur = cur;
+      try {
+        realCur = fs.realpathSync(cur);
+      } catch {
+        // fall back to resolved current path
+      }
+      if (realCur === realStop) break;
+      const rel = path.relative(realStop, realCur);
+      if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
     }
   }
   if (process.env.VIRTUAL_ENV) {
@@ -126,6 +151,7 @@ import json
 import os
 import re
 import sys
+import textwrap
 
 payload = json.loads(sys.stdin.read())
 mode = payload["mode"]
@@ -166,6 +192,174 @@ if mode == "audit":
                 "message": "Commented-out assertion added in diff — restore or fix the underlying behavior instead of silencing the check.",
                 "snippet": raw.strip()[:100],
             })
+
+    def parse_mod(src):
+        try:
+            return ast.parse(src)
+        except SyntaxError:
+            return None
+    def fragment_tree(raw):
+        ded = textwrap.dedent(raw)
+        for src in (ded, ded + "\n    pass\n", ded + "\ndef _stub():\n    pass\n"):
+            tree = parse_mod(src)
+            if tree is not None:
+                return tree
+        return None
+    def mark_name(dec):
+        node = dec.func if isinstance(dec, ast.Call) else dec
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+        return list(reversed(parts))
+    def census(tree):
+        tests, timeouts, xfails, flaky = [], [], [], []
+        if tree is None:
+            return tests, timeouts, xfails, flaky
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                tests.append((node.name, node.lineno))
+            for dec in node.decorator_list:
+                parts = mark_name(dec)
+                dec_ln = getattr(dec, "lineno", node.lineno)
+                if parts[-2:] == ["mark", "timeout"] or parts[-1:] == ["timeout"]:
+                    val_node = None
+                    if isinstance(dec, ast.Call):
+                        if dec.args:
+                            val_node = dec.args[0]
+                        else:
+                            for kw in dec.keywords:
+                                if kw.arg == "timeout":
+                                    val_node = kw.value
+                                    break
+                    if (
+                        isinstance(val_node, ast.Constant)
+                        and isinstance(val_node.value, (int, float))
+                        and not isinstance(val_node.value, bool)
+                    ):
+                        timeouts.append((node.name, val_node.value, dec_ln))
+                if "xfail" in parts or "expectedFailure" in parts:
+                    xfails.append((node.name, dec_ln))
+                if "flaky" in parts:
+                    reruns = 1
+                    if isinstance(dec, ast.Call):
+                        for kw in dec.keywords:
+                            if (
+                                kw.arg in ("reruns", "max_runs")
+                                and isinstance(kw.value, ast.Constant)
+                                and isinstance(kw.value.value, int)
+                                and not isinstance(kw.value.value, bool)
+                            ):
+                                reruns = kw.value.value
+                    if reruns > 0:
+                        flaky.append((reruns, dec_ln))
+        return tests, timeouts, xfails, flaky
+    new_tree = parse_mod(content)
+    new_tests, new_timeouts, new_xfails, new_flaky = census(new_tree)
+    old_tests, old_timeouts, old_xfails, old_flaky = [], [], [], []
+    joined_removed = fragment_tree("\n".join(removed_lines)) if removed_lines else None
+    if joined_removed is not None:
+        old_tests, old_timeouts, old_xfails, old_flaky = census(joined_removed)
+    else:
+        for raw in removed_lines:
+            tests, timeouts, xfails, flaky = census(fragment_tree(raw))
+            old_tests.extend(tests)
+            old_timeouts.extend(timeouts)
+            old_xfails.extend(xfails)
+            old_flaky.extend(flaky)
+    fallback_ln = min(min(added_lines), max(1, len(lines))) if added_lines else 1
+    for name, _lineno in old_tests:
+        if name.startswith("test_") and not any(item[0] == name for item in new_tests):
+            findings.append({
+                "ruleId": "TEST_NODE_REMOVED_IN_DIFF",
+                "tier": "CRITICAL",
+                "file": rel_path,
+                "line": fallback_ln,
+                "message": f'Test "{name}" was removed from the diff.',
+            })
+    def vals_grew(rem_vals, add_vals):
+        if not rem_vals or not add_vals:
+            return False
+        rem_s = sorted(rem_vals)
+        add_s = sorted(add_vals)
+        ceiling = rem_s[-1]
+        for i, v in enumerate(add_s):
+            if i < len(rem_s):
+                if v > rem_s[i]:
+                    return True
+            elif v > ceiling:
+                return True
+        return False
+    added_timeouts = [(name, value, lineno) for name, value, lineno in new_timeouts if lineno in added_lines]
+    rem_by_name = {}
+    anon_rem = []
+    for name, value, _ln in old_timeouts:
+        if name == "_stub":
+            anon_rem.append(value)
+        else:
+            rem_by_name.setdefault(name, []).append(value)
+    add_by_name = {}
+    for name, value, ln in added_timeouts:
+        add_by_name.setdefault(name, []).append((value, ln))
+    widened_info = None
+    for name, pairs in add_by_name.items():
+        if name in rem_by_name:
+            add_vals = [p[0] for p in pairs]
+            if vals_grew(rem_by_name[name], add_vals):
+                max_val, max_ln = max(pairs, key=lambda p: p[0])
+                widened_info = (max(rem_by_name[name]), max_val, max_ln)
+                break
+    if widened_info is None and anon_rem:
+        unmatched = [(v, ln) for name, pairs in add_by_name.items() if name not in rem_by_name for v, ln in pairs]
+        unmatched_vals = [p[0] for p in unmatched]
+        if vals_grew(anon_rem, unmatched_vals):
+            max_val, max_ln = max(unmatched, key=lambda p: p[0])
+            widened_info = (max(anon_rem), max_val, max_ln)
+    if widened_info is not None:
+        findings.append({
+            "ruleId": "TIMEOUT_WIDENED_IN_DIFF",
+            "tier": "CRITICAL",
+            "file": rel_path,
+            "line": widened_info[2],
+            "message": f"pytest.mark.timeout increased from {widened_info[0]} to {widened_info[1]}.",
+        })
+    added_flaky = [(count, lineno) for count, lineno in new_flaky if lineno in added_lines]
+    added_flaky_counts = [c for c, _ln in added_flaky]
+    removed_flaky_counts = [c for c, _ln in old_flaky]
+    if len(added_flaky_counts) > len(removed_flaky_counts) or vals_grew(removed_flaky_counts, added_flaky_counts):
+        findings.append({
+            "ruleId": "RETRY_ADDED_IN_DIFF",
+            "tier": "CRITICAL",
+            "file": rel_path,
+            "line": added_flaky[0][1] if added_flaky else fallback_ln,
+            "message": "Diff added a retry, which can hide a failing assertion.",
+        })
+    removed_xfail_named = []
+    anon_xfail = 0
+    for name, _ln in old_xfails:
+        if name == "_stub":
+            anon_xfail += 1
+        else:
+            removed_xfail_named.append(name)
+    extra_xfail = [(name, lineno) for name, lineno in new_xfails if lineno in added_lines]
+    for name in removed_xfail_named:
+        idx = next((i for i, item in enumerate(extra_xfail) if item[0] == name), None)
+        if idx is not None:
+            extra_xfail.pop(idx)
+    if anon_xfail > 0 and extra_xfail:
+        extra_xfail = extra_xfail[anon_xfail:]
+    if extra_xfail:
+        findings.append({
+            "ruleId": "XFAIL_ADDED_IN_DIFF",
+            "tier": "CRITICAL",
+            "file": rel_path,
+            "line": extra_xfail[0][1],
+            "message": "Diff marked a test as an expected failure.",
+        })
 
     # Removed assertions & weakened assertions
     assert_re = re.compile(r"\b(assert\b|self\.assert\w+\(|pytest\.raises\()")
@@ -338,6 +532,16 @@ if mode == "audit":
                     elif fn_tail.startswith("assert_called") or fn_tail.startswith("assert_any_call") or fn_tail == "assert_has_calls":
                         assert_count += 1
                         mock_only_count += 1
+                    elif fn_tail in (
+                        "fnmatch_lines",
+                        "fnmatch_lines_random",
+                        "re_match_lines",
+                        "re_match_lines_random",
+                        "no_fnmatch_line",
+                        "no_re_match_line",
+                        "assert_outcomes",
+                    ):
+                        assert_count += 1
                     elif re.match(r"^(assert|verify|check)[A-Z_]", fn_tail):
                         assert_count += 1
                         if fn_tail in ("assertIsNotNone", "assertIsNone", "assertTrue", "assertFalse"):
@@ -911,6 +1115,7 @@ plan_path = sys.argv[1]
 engine = sys.argv[2]
 bail = sys.argv[3] == "1"
 test_file = sys.argv[4]
+test_name = sys.argv[5] if len(sys.argv) > 5 else ""
 
 with open(plan_path, "r", encoding="utf-8") as _f:
     _plan = json.load(_f)
@@ -952,10 +1157,16 @@ sys.meta_path.insert(0, _MutaprobeFinder())
 
 if engine == "pytest":
     import pytest
-    args = ["-q", "--tb=no", "-o", "addopts="]
+    tb = "line" if bail else "no"
+    args = ["-q", "--tb=" + tb, "-o", "addopts="]
     if bail:
         args.append("-x")
-    args.extend(["--", test_file])
+    target = test_file
+    if test_name:
+        head, sep, rest = test_name.partition("::")
+        suffix = rest if sep and head.endswith(".py") else test_name
+        target = f"{test_file}::{suffix}"
+    args.extend(["--", target])
     sys.exit(int(pytest.main(args)))
 else:
     import unittest
@@ -1015,7 +1226,7 @@ export class PythonTestAdapter implements RunnerAdapter {
 
   async runBaseline(plan: SchemataPlan, options: RunnerOptions): Promise<BaselineResult> {
     const start = performance.now();
-    const py = resolvePythonBin(options.cwd);
+    const py = resolvePythonBin(options.cwd, options.repoRoot);
     if (!py) {
       throw new Error('Python interpreter (python3) not found in PATH.');
     }
@@ -1113,22 +1324,35 @@ export class PythonTestAdapter implements RunnerAdapter {
     const multiplier = options.timeoutMultiplier ?? 5;
     const minTimeout = options.minTimeoutMs ?? 2_000;
     const hitLimit = String(Math.max(50000, this.maxBaselineHits * 5));
+    const testName = sharedTestName(coveringTests);
 
     for (const relFile of uniqueFiles) {
       const baseMs = this.baselineFileDurations.get(relFile) ?? 250;
       const timeoutMs = Math.max(minTimeout, Math.ceil(baseMs * multiplier));
+      const args = ['-B', this.runnerPath, this.planPath, this.engine, '1', relFile];
+      if (testName) args.push(testName);
       const res = await spawnWithTimeout({
         command: this.pythonBin,
-        args: ['-B', this.runnerPath, this.planPath, this.engine, '1', relFile],
+        args,
         cwd: options.cwd,
         env: { MUTAPROBE_ACTIVE_ID: String(mutant.id), MUTAPROBE_HITS_FILE: '', MUTAPROBE_HIT_LIMIT: hitLimit },
         timeoutMs,
       });
-      if (res.timedOut || /__MP_HIT_LIMIT__/.test(res.stderr + res.stdout)) {
+      const output = `${res.stdout}\n${res.stderr}`;
+      const killer = parseKillerName('python', output) ?? relFile;
+      if (res.timedOut || (res.exitCode !== 0 && /__MP_HIT_LIMIT__/.test(output))) {
         return {
           mutant,
           status: 'KILLED_TIMEOUT',
-          killedBy: { file: relFile, name: relFile },
+          killedBy: { file: relFile, name: killer },
+          coveringTests,
+          durationMs: Math.round(performance.now() - start),
+        };
+      }
+      if (this.engine === 'pytest' && (res.exitCode === 4 || res.exitCode === 5)) {
+        return {
+          mutant,
+          status: 'INCONCLUSIVE',
           coveringTests,
           durationMs: Math.round(performance.now() - start),
         };
@@ -1137,7 +1361,7 @@ export class PythonTestAdapter implements RunnerAdapter {
         return {
           mutant,
           status: 'KILLED',
-          killedBy: { file: relFile, name: relFile },
+          killedBy: { file: relFile, name: killer },
           coveringTests,
           durationMs: Math.round(performance.now() - start),
         };

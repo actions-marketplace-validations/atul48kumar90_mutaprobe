@@ -29,7 +29,12 @@ export type TheaterRuleId =
   | 'WEAK_ASSERTION_ONLY'
   | 'MOCK_ONLY_ASSERTION'
   | 'MOCK_ECHO_ASSERTION'
-  | 'SNAPSHOT_ONLY_ASSERTION';
+  | 'SNAPSHOT_ONLY_ASSERTION'
+  | 'TEST_NODE_REMOVED_IN_DIFF'
+  | 'TIMEOUT_WIDENED_IN_DIFF'
+  | 'RETRY_ADDED_IN_DIFF'
+  | 'SNAPSHOT_OR_GOLDEN_UPDATED_IN_DIFF'
+  | 'XFAIL_ADDED_IN_DIFF';
 
 export interface TheaterFinding {
   ruleId: TheaterRuleId;
@@ -96,7 +101,8 @@ export type MutantStatus =
   | 'KILLED_TIMEOUT'
   | 'SURVIVED'
   | 'NO_COVERAGE'
-  | 'INCONCLUSIVE';
+  | 'INCONCLUSIVE'
+  | 'FLAKY_KILL';
 
 export interface RepairTarget {
   suggestedTestFile?: string;
@@ -126,6 +132,7 @@ export interface BaselineSnapshot {
   mutantsKilled: number;
   theaterCount: number;
   updatedAt: string;
+  killedFingerprints?: string[];
 }
 
 export type RunnerName = 'vitest' | 'node' | 'bun' | 'jest' | 'python';
@@ -144,7 +151,8 @@ export type CheckVerdict =
   | 'FAIL'
   | 'NO_EXECUTABLE_CHANGES'
   | 'BASELINE_FAILED'
-  | 'CONFIG_ERROR';
+  | 'CONFIG_ERROR'
+  | 'VOID';
 
 export const EXIT_CODES = {
   PASS: 0,
@@ -152,6 +160,7 @@ export const EXIT_CODES = {
   HOOK_BLOCK: 2,
   BASELINE_FAILED: 3,
   CONFIG_ERROR: 4,
+  VOID: 5,
 } as const;
 
 export type ExitCode = (typeof EXIT_CODES)[keyof typeof EXIT_CODES];
@@ -173,6 +182,39 @@ export interface CheckOptions {
   writeBaselinePath?: string;
   ratchet?: boolean;
   minScore?: number;
+  proveRed?: boolean;
+  guard?: boolean;
+  stamp?: boolean;
+  /** Default true. Set false to skip the kill rerun (benchmarks). */
+  confirmKills?: boolean;
+}
+
+export interface ProveRedCase {
+  testFile: string;
+  testName: string;
+  head: 'pass' | 'fail' | 'missing';
+  reverted: 'pass' | 'fail' | 'missing' | 'build';
+  verdict: 'catches' | 'not-differential' | 'build-only' | 'broken' | 'not-run';
+}
+
+export interface ProveRedReport {
+  ok: boolean;
+  cases: ProveRedCase[];
+  catches: number;
+  notDifferential: number;
+  buildOnly: number;
+  error?: string;
+}
+
+export interface RunStamp {
+  version: 1;
+  sha: string;
+  tree: string;
+  mode: DiffMode;
+  verdict: CheckVerdict;
+  exitCode: ExitCode;
+  truthScore: number | null;
+  toolVersion: string;
 }
 
 export interface CheckReport {
@@ -199,6 +241,9 @@ export interface CheckReport {
   baselineDelta?: BaselineDelta;
   workspaces?: string[];
   errorMessage?: string;
+  voidReason?: string;
+  proveRed?: ProveRedReport;
+  stamp?: RunStamp;
 }
 
 export function computeTruthScore(input: {

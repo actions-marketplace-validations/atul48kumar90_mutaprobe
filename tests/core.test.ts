@@ -40,6 +40,7 @@ describe('types & scoring', () => {
       HOOK_BLOCK: 2,
       BASELINE_FAILED: 3,
       CONFIG_ERROR: 4,
+      VOID: 5,
     });
   });
 });

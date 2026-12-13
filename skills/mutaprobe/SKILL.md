@@ -26,7 +26,8 @@ A green test suite only proves code executed — not that your tests notice when
    - **Equivalent mutants**: if a surviving mutant is genuinely behaviorally equivalent (e.g., an optimization fast-path whose fallback computes the exact same output), do **not** write brittle implementation-coupled tests — document why and mark the line with `// mutaprobe-ignore-next-line <reason>` (or `# mutaprobe-ignore-next-line <reason>` in Python).
    - Do **not** weaken assertions or skip tests to silence a check.
 
-3. **Re-run `npx mutaprobe check`** and confirm `verdict=PASS` before reporting done.
+3. **Re-run `npx mutaprobe check`** and confirm `verdict=PASS` before reporting done. A `VOID` verdict means the control run failed with no mutation active — do not treat that score as evidence.
+4. On a pull request, `npx mutaprobe prove-red --base origin/main` checks that new tests fail when the production diff is reverted. An import or syntax error on the old tree is not proof. Use `--guard --baseline <path>` to catch lost protection on previously killed mutants, and `--format html` for a single-file survivor report.
 
 ## Honest Scope
 Mutation testing proves your tests detect changes to the code as written — it does not prove requirements were understood correctly. Pair with spec review for ambiguous requirements.
