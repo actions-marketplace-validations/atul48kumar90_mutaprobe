@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { TestSpecification, Vitest } from 'vitest/node';
+import { normalizePosix } from './diff.js';
 import { spawnWithTimeout } from './exec.js';
+import { isTestExcluded, repoRelativePath } from './scopes.js';
 import type {
   BaselineResult,
   MutantOutcome,
@@ -19,6 +21,7 @@ export interface RunnerOptions {
   repoRoot?: string;
   timeoutMultiplier?: number;
   minTimeoutMs?: number;
+  testExclude?: string[];
 }
 
 export interface RunnerAdapter {
@@ -209,6 +212,37 @@ function detectLegacyVitestHints(cwd: string): { environment?: string; globals?:
   return {};
 }
 
+const LEGACY_VITEST_DEFAULT_EXCLUDES = [
+  '**/node_modules/**',
+  '**/dist/**',
+  '**/cypress/**',
+  '**/.{idea,git,cache,output,temp}/**',
+  '**/{karma,rollup,webpack,vite,vitest,jest,ava,babel,nyc,cypress,tsup,build,eslint,prettier}.config.*',
+];
+
+export function buildLegacyVitestExclude(cwd: string, repoRoot: string | undefined, testExclude: string[]): string[] {
+  const excluded = new Set<string>(LEGACY_VITEST_DEFAULT_EXCLUDES);
+  const pkgRel = repoRelativePath(repoRoot, cwd)?.replace(/\/+$/, '') ?? '';
+  for (const raw of testExclude) {
+    let pat = normalizePosix(raw).replace(/\/+$/, '');
+    if (!pat) continue;
+    if (pkgRel) {
+      if (pat === pkgRel) {
+        excluded.add('**/*');
+        continue;
+      }
+      if (pat.startsWith(`${pkgRel}/`)) {
+        pat = pat.slice(pkgRel.length + 1);
+      }
+    }
+    excluded.add(pat);
+    if (!pat.endsWith('/**') && !pat.endsWith('*')) {
+      excluded.add(`${pat}/**`);
+    }
+  }
+  return [...excluded];
+}
+
 export class VitestAdapter implements RunnerAdapter {
   readonly name = 'vitest' as const;
   private vitest: Vitest | null = null;
@@ -218,6 +252,8 @@ export class VitestAdapter implements RunnerAdapter {
   private maxBaselineHitCount = 0;
   private activePlan: SchemataPlan | null = null;
   private activeCwd = '';
+  private activeRepoRoot?: string;
+  private activeTestExclude?: string[];
   // Legacy Vitest 1.x/2.x CLI schemata fallback (enables global mutaprobe without global vitest peer dep)
   private cliFallback: { command: string; prefixArgs: string[] } | null = null;
   private cliFallbackConfigPath: string | null = null;
@@ -258,6 +294,7 @@ export class VitestAdapter implements RunnerAdapter {
     cwd: string,
     stopAt: string | undefined,
     startMs: number,
+    testExclude?: string[],
   ): Promise<BaselineResult> {
     const cli = findLocalVitestCli(cwd, stopAt);
     if (!cli) {
@@ -327,6 +364,7 @@ export default {
     ${hints.environment ? `environment: ${JSON.stringify(hints.environment)},` : ''}
     ${hints.globals ? 'globals: true,' : ''}
     setupFiles: [${JSON.stringify(setupPath)}],
+    ${testExclude && testExclude.length > 0 ? `exclude: ${JSON.stringify(buildLegacyVitestExclude(cwd, stopAt, testExclude))},` : ''}
     pool: 'forks',
     coverage: { enabled: false },
   },
@@ -414,7 +452,12 @@ export default {
     return { mutant, status: 'SURVIVED', coveringTests, durationMs };
   }
 
-  private async bootVitest(plan: SchemataPlan, cwd: string): Promise<TestSpecification[]> {
+  private async bootVitest(
+    plan: SchemataPlan,
+    cwd: string,
+    repoRoot?: string,
+    testExclude?: string[],
+  ): Promise<TestSpecification[]> {
     const { mod, vitestImportSpecifier } = await loadVitestNode(cwd);
     const { createVitest } = mod;
     const setupFile = this.createTempSetupFile(vitestImportSpecifier);
@@ -494,9 +537,43 @@ export default {
       await vitest.init();
     }
 
-    let specs = await vitest.getRelevantTestSpecifications();
+    const filterExcluded = (list: TestSpecification[]): TestSpecification[] => {
+      if (!testExclude || testExclude.length === 0) return list;
+      let realRepoRoot = repoRoot ? path.resolve(repoRoot) : undefined;
+      if (realRepoRoot) {
+        try {
+          realRepoRoot = fs.realpathSync(realRepoRoot);
+        } catch {
+          // keep resolved repoRoot
+        }
+      }
+      const resolvedCwd = path.resolve(cwd);
+      const resolvedRepoRoot = repoRoot ? path.resolve(repoRoot) : undefined;
+      return list.filter((spec) => {
+        const resolvedSpec = path.resolve(spec.moduleId);
+        let realSpec = resolvedSpec;
+        try {
+          realSpec = fs.realpathSync(resolvedSpec);
+        } catch {
+          // keep resolvedSpec
+        }
+        const rel = path.relative(realCwd, realSpec);
+        const repoRel = realRepoRoot ? path.relative(realRepoRoot, realSpec) : undefined;
+        if (isTestExcluded(rel, testExclude, repoRel)) return false;
+        const rawRel = path.relative(resolvedCwd, resolvedSpec);
+        if (!rawRel.startsWith('..') && !path.isAbsolute(rawRel)) {
+          const rawRepoRel = resolvedRepoRoot ? path.relative(resolvedRepoRoot, resolvedSpec) : undefined;
+          const containedRepoRel =
+            rawRepoRel && !rawRepoRel.startsWith('..') && !path.isAbsolute(rawRepoRel) ? rawRepoRel : undefined;
+          if (isTestExcluded(rawRel, testExclude, containedRepoRel)) return false;
+        }
+        return true;
+      });
+    };
+
+    let specs = filterExcluded(await vitest.getRelevantTestSpecifications());
     if (specs.length === 0) {
-      specs = await vitest.globTestSpecifications();
+      specs = filterExcluded(await vitest.globTestSpecifications());
     }
     this.specByFile.clear();
     for (const spec of specs) {
@@ -525,16 +602,18 @@ export default {
     const { cwd } = options;
     this.activePlan = plan;
     this.activeCwd = cwd;
+    this.activeRepoRoot = options.repoRoot;
+    this.activeTestExclude = options.testExclude;
     this.cliFallback = null;
     this.cliFallbackConfigPath = null;
 
     let specs: TestSpecification[];
     try {
-      specs = await this.bootVitest(plan, cwd);
+      specs = await this.bootVitest(plan, cwd, options.repoRoot, options.testExclude);
     } catch (bootErr) {
       // Automatically fall back to local Vitest 1.x/2.x CLI schemata runner when Vitest 3+ Node API is unavailable
       if (findLocalVitestCli(cwd, options.repoRoot)) {
-        return this.runLegacyCliBaseline(plan, cwd, options.repoRoot, startMs);
+        return this.runLegacyCliBaseline(plan, cwd, options.repoRoot, startMs, options.testExclude);
       }
       throw bootErr;
     }
@@ -646,7 +725,7 @@ export default {
 
     // Lazily reboot warm Vitest instance if a previous mutant wedged the worker via timeout
     if (!this.vitest) {
-      await this.bootVitest(this.activePlan, this.activeCwd);
+      await this.bootVitest(this.activePlan, this.activeCwd, this.activeRepoRoot, this.activeTestExclude);
     }
 
     const startMs = performance.now();

@@ -171,8 +171,17 @@ export function isPythonFile(relPath: string): boolean {
   return normalizePosix(relPath).toLowerCase().endsWith('.py');
 }
 
+function isTestFixturePath(normalized: string): boolean {
+  const segs = normalized.split('/');
+  const testIdx = segs.findIndex((seg) => seg === 'test' || seg === 'tests' || seg === '__tests__');
+  if (testIdx < 0) return false;
+  return segs.slice(testIdx + 1, -1).some((seg) => seg === 'fixtures' || seg === '__fixtures__');
+}
+
 export function isSupportedCodeFile(relPath: string): boolean {
   const normalized = normalizePosix(relPath);
+  if (path.posix.basename(normalized).startsWith('.')) return false;
+  if (isTestFixturePath(normalized)) return false;
   if (normalized.endsWith('.d.ts') || normalized.endsWith('.d.mts') || normalized.endsWith('.d.cts')) {
     return false;
   }
@@ -182,8 +191,10 @@ export function isSupportedCodeFile(relPath: string): boolean {
 
 export function isTestFile(relPath: string): boolean {
   const normalized = normalizePosix(relPath);
+  const base = path.posix.basename(normalized);
+  if (base.startsWith('.')) return false;
+  if (isTestFixturePath(normalized)) return false;
   if (isPythonFile(normalized)) {
-    const base = path.posix.basename(normalized);
     if (PY_NON_TEST_BASENAMES.has(base)) return false;
     return PY_TEST_FILE_PATTERN.test(normalized) || /(^|\/)tests?\/.*\.py$/.test(normalized);
   }

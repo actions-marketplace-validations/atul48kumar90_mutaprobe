@@ -145,7 +145,7 @@ Installs `.agents/skills/mutaprobe/SKILL.md` so Claude Code, Cursor, and Codex k
 ```bash
 npx mutaprobe init --gha
 ```
-Or reference the moving `@v0` major tag (or pinned `@v0.4.0`) in `.github/workflows/mutaprobe.yml` (add `security-events: write` when `upload-sarif: 'true'`):
+Or reference the moving `@v0` major tag (or pinned `@v0.4.1`) in `.github/workflows/mutaprobe.yml` (add `security-events: write` when `upload-sarif: 'true'`):
 ```yaml
 - uses: atul48kumar90/mutaprobe@v0
   with:
@@ -155,6 +155,8 @@ Or reference the moving `@v0` major tag (or pinned `@v0.4.0`) in `.github/workfl
     upload-sarif: 'true'          # Inline surviving-mutant annotations via GitHub Code Scanning
     baseline-file: '.mutaprobe-baseline.json'
     ratchet: 'true'               # Optional: only block on score regression + critical theater
+    prove-red: 'false'            # Optional: verify new tests fail on base commit
+    guard: 'false'                # Optional: fail if previously killed mutants lose coverage
 ```
 Posts and updates a single sticky `<!-- mutaprobe-report -->` PR comment with **Test Truth Score** (plus baseline delta), **Test-Theater Findings**, and **Surviving / Uncovered Mutants**, optionally uploads **SARIF 2.1.0** inline PR diff annotations, and fails CI on `CRITICAL` findings or score regressions.
 
@@ -165,12 +167,16 @@ Posts and updates a single sticky `<!-- mutaprobe-report -->` PR comment with **
 - **Differential Red Proof (`prove-red` / `--prove-red`)**: Checks out `--base <ref>` in a temporary git worktree to verify newly added or edited tests fail when the production diff is reverted. Rejects compile/import-only errors (`buildOnly`) as non-proof.
 - **Baseline Kill Guard (`guard --baseline <path>` / `--guard`)**: Tracks location-agnostic fingerprints of previously killed mutants and fails if test changes drop protection on any guarded mutant, even when surrounding line numbers shift.
 - **HEAD Run Stamp (`--stamp` & `stamp --require`)**: Writes `.git/mutaprobe-stamp.json` bound to the `HEAD` commit SHA and clean worktree digest so CI or pre-push checks can verify an unskipped passing `HEAD` run (enforced automatically by `action.yml`).
-- **Per-Scope Score Thresholds (`.mutaprobe.json`)**: Enforce stricter Test Truth Score minimums on critical modules (up to 200 rules):
+- **Per-Scope Score Thresholds & Test Exclusions (`.mutaprobe.json`)**: Enforce stricter Test Truth Score minimums on critical modules (up to 200 rules) and optionally exclude non-unit tests (such as integration or docs suites) from runner execution:
   ```json
   {
     "scopes": [
       { "include": "src/auth/**", "minScore": 90 },
       { "include": "src/billing/*.ts", "minScore": 80 }
+    ],
+    "testExclude": [
+      "tests/integration/**",
+      "tests/test_docs.py"
     ]
   }
   ```

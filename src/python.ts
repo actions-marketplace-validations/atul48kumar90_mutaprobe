@@ -6,6 +6,7 @@ import { isIgnoredPath, isTestFile, loadIgnorePatterns, normalizePosix } from '.
 import { CONTROL_MUTANT_ID } from './integrity.js';
 import { parseKillerName, sharedTestName } from './killer.js';
 import { mapWithConcurrency, spawnWithTimeout } from './exec.js';
+import { isTestExcluded, repoRelativePath } from './scopes.js';
 import type {
   BaselineResult,
   MutantOperatorId,
@@ -362,8 +363,8 @@ if mode == "audit":
         })
 
     # Removed assertions & weakened assertions
-    assert_re = re.compile(r"\b(assert\b|self\.assert\w+\(|pytest\.raises\()")
-    strong_re = re.compile(r"(==|!=|<=|>=|<|>|\bin\b|\bis\s+(True|False)\b|self\.assert(Equal|NotEqual|AlmostEqual|In|NotIn|DictEqual|ListEqual|SetEqual|Regex|Raises|RaisesRegex)|pytest\.raises\([^)]*match=)")
+    assert_re = re.compile(r"\b(assert\b|self\.assert\w+\(|pytest\.(?:raises|warns|deprecated_call)\()")
+    strong_re = re.compile(r"(==|!=|<=|>=|<|>|\bin\b|\bis\s+(True|False)\b|self\.assert(Equal|NotEqual|AlmostEqual|In|NotIn|DictEqual|ListEqual|SetEqual|Regex|Raises|RaisesRegex|Warns|WarnsRegex)|pytest\.(?:raises|warns)\([^)]*match=)")
     weak_re = re.compile(r"(assert\s+\w+\s+is\s+not\s+None|self\.assertIsNotNone\(|assert\s+bool\()")
     if removed_lines:
         rem_count = 0
@@ -527,7 +528,15 @@ if mode == "audit":
                 elif isinstance(sub, ast.Call):
                     fn_src = ast.unparse(sub.func)
                     fn_tail = fn_src.split(".")[-1]
-                    if fn_src in ("pytest.raises", "self.assertRaises", "self.assertRaisesRegex"):
+                    if fn_src in (
+                        "pytest.raises",
+                        "pytest.warns",
+                        "pytest.deprecated_call",
+                        "self.assertRaises",
+                        "self.assertRaisesRegex",
+                        "self.assertWarns",
+                        "self.assertWarnsRegex",
+                    ):
                         assert_count += 1
                     elif fn_tail.startswith("assert_called") or fn_tail.startswith("assert_any_call") or fn_tail == "assert_has_calls":
                         assert_count += 1
@@ -1232,7 +1241,10 @@ export class PythonTestAdapter implements RunnerAdapter {
     }
     this.pythonBin = py;
     this.engine = hasPytest(py, options.cwd) ? 'pytest' : 'unittest';
-    this.testFiles = discoverPythonTestFiles(options.cwd);
+    this.testFiles = discoverPythonTestFiles(options.cwd).filter((rel) => {
+      const repoRel = repoRelativePath(options.repoRoot, path.join(options.cwd, rel));
+      return !isTestExcluded(rel, options.testExclude, repoRel);
+    });
     if (this.testFiles.length === 0) {
       throw new Error(`No Python test files found in ${options.cwd}.`);
     }
