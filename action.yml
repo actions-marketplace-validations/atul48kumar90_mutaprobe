@@ -44,6 +44,14 @@ inputs:
     description: 'Optional minimum Test Truth Score threshold (0-100)'
     required: false
     default: ''
+  prove-red:
+    description: 'Require newly added or edited tests to fail when the production diff is reverted'
+    required: false
+    default: 'false'
+  guard:
+    description: 'With baseline-file, fail if protection is lost on previously killed mutants'
+    required: false
+    default: 'false'
 
 runs:
   using: 'composite'
@@ -62,6 +70,8 @@ runs:
         INPUT_BASELINE_FILE: ${{ inputs.baseline-file }}
         INPUT_RATCHET: ${{ inputs.ratchet }}
         INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_PROVE_RED: ${{ inputs.prove-red }}
+        INPUT_GUARD: ${{ inputs.guard }}
       run: |
         BASE="$INPUT_BASE_REF"
         if [ -z "$BASE" ] && [ -n "$GITHUB_BASE_REF" ]; then
@@ -97,11 +107,17 @@ runs:
         if [ -n "$INPUT_MIN_SCORE" ]; then
           ARGS+=(--min-score "$INPUT_MIN_SCORE")
         fi
+        if [ "$INPUT_PROVE_RED" = "true" ]; then
+          ARGS+=(--prove-red)
+        fi
+        if [ "$INPUT_GUARD" = "true" ]; then
+          ARGS+=(--guard)
+        fi
         set +e
         REPORT_PATH="$TMP_DIR/mutaprobe-report.md"
-        npx --yes mutaprobe@0.4.0 "${ARGS[@]}" > "$REPORT_PATH"
+        npx --yes mutaprobe@0.4.1 "${ARGS[@]}" > "$REPORT_PATH"
         CODE=$?
-        if [ "$CODE" -eq 0 ] && ! npx --yes mutaprobe@0.4.0 stamp --require; then
+        if [ "$CODE" -eq 0 ] && ! npx --yes mutaprobe@0.4.1 stamp --require; then
           echo "mutaprobe stamp does not match HEAD" >&2
           CODE=1
         fi

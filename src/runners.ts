@@ -9,6 +9,7 @@ import { mapWithConcurrency, spawnWithTimeout } from './exec.js';
 import { CONTROL_MUTANT_ID } from './integrity.js';
 import { escapeRegExp, jestFailedFile, parseKillerName, sharedTestName } from './killer.js';
 import { detectPythonTests, PythonTestAdapter } from './python.js';
+import { isTestExcluded, repoRelativePath } from './scopes.js';
 import type {
   BaselineResult,
   MutantOutcome,
@@ -243,7 +244,10 @@ abstract class SubprocessSchemataAdapter implements RunnerAdapter {
 
   async runBaseline(plan: SchemataPlan, options: RunnerOptions): Promise<BaselineResult> {
     const start = performance.now();
-    const discovered = discoverTestFiles(options.cwd);
+    const discovered = discoverTestFiles(options.cwd).filter((rel) => {
+      const repoRel = repoRelativePath(options.repoRoot, path.join(options.cwd, rel));
+      return !isTestExcluded(rel, options.testExclude, repoRel);
+    });
     const filtered = this.filterTestFiles(discovered, options.cwd);
     this.testFiles = filtered.length > 0 ? filtered : discovered;
     if (this.testFiles.length === 0) {

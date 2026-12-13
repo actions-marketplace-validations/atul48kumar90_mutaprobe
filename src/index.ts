@@ -1,22 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
 import { auditTestFiles } from './audit.js';
 import { MutantCache } from './cache.js';
 import { isPythonFile, normalizePosix, sliceGitDiff } from './diff.js';
-import { resolveContainedEntry } from './exec.js';
+import { readFileNoFollow, resolveContainedEntry } from './exec.js';
 import { diffCoverage } from './coverage-gate.js';
 import { lostFromPaired, matchShiftedSites, pairFingerprintStatus, parseFingerprint } from './guard.js';
 import { formatHtml } from './html.js';
 import { confirmKill, controlMutant, integrityVoid } from './integrity.js';
 import { buildSchemataPlan, planMutants, planMutantsForFile } from './mutants.js';
 import { runProveRed, type ProveRunner } from './prove-red.js';
-import { loadScopes, scopeScore } from './scopes.js';
+import { isTestExcluded, loadScopes, repoRelativePath, scopeScore } from './scopes.js';
 import { writeRunStamp } from './stamp.js';
 import { detectPythonTests, PythonTestAdapter } from './python.js';
 import { computeBaselineDelta, readBaselineSnapshot, writeBaselineSnapshot } from './ratchet.js';
 import {
   autoSelectAdapter,
   BunTestAdapter,
+  discoverTestFiles,
   JestAdapter,
   NodeTestAdapter,
 } from './runners.js';
@@ -57,7 +59,7 @@ export {
   emitSchemataForFile,
   buildSchemataPlan,
 } from './mutants.js';
-export { VitestAdapter, detectVitest, prefersForksPool, type RunnerAdapter, type RunnerOptions } from './vitest.js';
+export { VitestAdapter, buildLegacyVitestExclude, detectVitest, prefersForksPool, type RunnerAdapter, type RunnerOptions } from './vitest.js';
 export {
   NodeTestAdapter,
   BunTestAdapter,
@@ -87,7 +89,7 @@ export { diffCoverage, diffCoverageBlocks } from './coverage-gate.js';
 export { classifyProveCase, detectProveRunner, judgeScopedTests, runProveRed, titlesOwningAddedLines } from './prove-red.js';
 export { writeFileNoFollow } from './exec.js';
 export { mutantFingerprint, lostFingerprints, killedFingerprints } from './guard.js';
-export { loadScopes, scopeScore } from './scopes.js';
+export { loadScopes, scopeScore, isTestExcluded, repoRelativePath } from './scopes.js';
 export { readRunStamp, stampMatchesHead, writeRunStamp, headSha } from './stamp.js';
 export { formatHtml } from './html.js';
 export { jestFailedFile, parseKillerName } from './killer.js';
@@ -375,9 +377,23 @@ export async function runCheck(
   }
 
   const stampIf = (report: CheckReport): CheckReport => {
-    if (!options.stamp || options.auditOnly || report.mode === 'files' || report.verdict === 'CONFIG_ERROR') return report;
+    if (!options.stamp || options.auditOnly || report.verdict === 'CONFIG_ERROR') return report;
+    if (report.mode === 'files') {
+      process.stderr.write('mutaprobe: --stamp skipped in --files mode (stamps require a diff/working-tree check).\n');
+      return report;
+    }
     const stamp = writeRunStamp(options.cwd, report);
-    return stamp ? { ...report, stamp } : report;
+    if (!stamp) {
+      const reason =
+        report.mode === 'range'
+          ? 'because the git worktree has uncommitted or untracked files'
+          : report.mode === 'staged'
+            ? 'because the git worktree has unstaged or untracked files (or no valid git HEAD)'
+            : '(no clean git HEAD or partially staged files)';
+      process.stderr.write(`mutaprobe: --stamp skipped ${reason}.\n`);
+      return report;
+    }
+    return { ...report, stamp };
   };
 
   if (options.ratchet && !baselineSnapshot) {
@@ -621,7 +637,11 @@ export async function runCheck(
     try {
       let baseline;
       try {
-        baseline = await adapter.runBaseline(plan, { cwd: group.cwd, repoRoot: options.cwd });
+        baseline = await adapter.runBaseline(plan, {
+          cwd: group.cwd,
+          repoRoot: options.cwd,
+          testExclude: scopes.testExclude,
+        });
       } catch (err) {
         return makeReport(startMs, {
           verdict: 'CONFIG_ERROR',
@@ -813,6 +833,15 @@ export async function runCheck(
   }
   if (coverageFailed) {
     failureMessages.push(`Changed lines have no test hits: ${uncoveredKeys.slice(0, 20).join(', ')}`);
+    const seenHints = new Set<string>();
+    for (const group of groups) {
+      if (group.ecosystem === 'python') continue;
+      const hint = detectPrebuiltSelfImport(group.cwd, scopes.testExclude, options.cwd);
+      if (hint && !seenHints.has(hint)) {
+        seenHints.add(hint);
+        failureMessages.push(hint);
+      }
+    }
   }
 
   const fin = finalizeVerdict({
@@ -856,6 +885,115 @@ export async function runCheck(
   }
 
   return stampIf(report);
+}
+
+function hasPrebuiltEntryTarget(value: unknown, depth = 0): boolean {
+  if (depth > 6 || value === null || value === undefined) return false;
+  if (typeof value === 'string') return /^\.?\/?(dist|build)\//i.test(value) && !/\.d\.[cm]?ts$/i.test(value);
+  if (Array.isArray(value)) return value.some((item) => hasPrebuiltEntryTarget(item, depth + 1));
+  if (typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>).some(
+      ([k, v]) => k !== 'types' && hasPrebuiltEntryTarget(v, depth + 1),
+    );
+  }
+  return false;
+}
+
+function matchesSelfSpecifier(specifier: string, pkgName: string): boolean {
+  return specifier === pkgName || specifier.startsWith(`${pkgName}/`);
+}
+
+function hasRuntimeSelfImport(content: string, fileName: string, pkgName: string): boolean {
+  if (!content.includes(pkgName)) return false;
+  const sf = ts.createSourceFile(fileName, content, ts.ScriptTarget.Latest, false);
+  let found = false;
+
+  function visit(node: ts.Node): void {
+    if (found) return;
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      if (matchesSelfSpecifier(node.moduleSpecifier.text, pkgName)) {
+        const clause = node.importClause;
+        if (!clause) {
+          found = true;
+          return;
+        }
+        if (!clause.isTypeOnly) {
+          const allNamedTypeOnly =
+            !clause.name &&
+            clause.namedBindings &&
+            ts.isNamedImports(clause.namedBindings) &&
+            clause.namedBindings.elements.length > 0 &&
+            clause.namedBindings.elements.every((el) => el.isTypeOnly);
+          if (!allNamedTypeOnly) {
+            found = true;
+            return;
+          }
+        }
+      }
+      return;
+    }
+    if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      if (matchesSelfSpecifier(node.moduleSpecifier.text, pkgName) && !node.isTypeOnly) {
+        const allNamedTypeOnly =
+          node.exportClause &&
+          ts.isNamedExports(node.exportClause) &&
+          node.exportClause.elements.length > 0 &&
+          node.exportClause.elements.every((el) => el.isTypeOnly);
+        if (!allNamedTypeOnly) {
+          found = true;
+          return;
+        }
+      }
+      return;
+    }
+    if (ts.isCallExpression(node) && node.arguments.length >= 1 && ts.isStringLiteralLike(node.arguments[0])) {
+      const isImportOrRequire =
+        node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === 'require');
+      if (isImportOrRequire && matchesSelfSpecifier(node.arguments[0].text, pkgName)) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
+  return found;
+}
+
+export function detectPrebuiltSelfImport(cwd: string, testExclude?: string[], repoRoot?: string): string | null {
+  const pkgRes = readFileNoFollow(path.join(cwd, 'package.json'), cwd);
+  if (!pkgRes.ok) return null;
+  let pkg: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(pkgRes.content);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    pkg = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const pkgName = typeof pkg.name === 'string' ? pkg.name.trim() : '';
+  if (!pkgName) return null;
+
+  const pointsToBuild =
+    hasPrebuiltEntryTarget(pkg.main) ||
+    hasPrebuiltEntryTarget(pkg.module) ||
+    hasPrebuiltEntryTarget(pkg.exports);
+  if (!pointsToBuild) return null;
+
+  const discovered = discoverTestFiles(cwd).filter((rel) => {
+    const repoRel = repoRelativePath(repoRoot, path.join(cwd, rel));
+    return !isTestExcluded(rel, testExclude, repoRel);
+  });
+  for (const rel of discovered.slice(0, 15)) {
+    const fileRes = readFileNoFollow(path.join(cwd, rel), cwd);
+    if (!fileRes.ok) continue;
+    if (hasRuntimeSelfImport(fileRes.content, rel, pkgName)) {
+      return `Hint: tests import "${pkgName}" (which resolves to built output in package.json) instead of source files, so in-memory src/ mutants were not executed.`;
+    }
+  }
+  return null;
 }
 
 function resolveContainedSourceFile(cwd: string, relPath: string): string | null {

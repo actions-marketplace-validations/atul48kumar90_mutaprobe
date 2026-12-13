@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runInit } from '../src/cli.js';
 import { sliceGitDiff } from '../src/diff.js';
 import { readFileNoFollow, resolveContainedPath, resolveSafeGitDir, writeFileAtomicNoFollow } from '../src/exec.js';
@@ -15,14 +15,19 @@ import { worktreeDigest } from '../src/stamp.js';
 import {
   auditPythonTestFile,
   auditTestFile,
+  buildLegacyVitestExclude,
   CONTROL_MUTANT_ID,
   classifyProveCase,
   confirmKill,
+  detectPrebuiltSelfImport,
   detectProveRunner,
   judgeScopedTests,
   diffCoverage,
   diffCoverageBlocks,
   isSnapshotArtifact,
+  isSupportedCodeFile,
+  isTestExcluded,
+  isTestFile,
   jestFailedFile,
   formatHtml,
   formatReport,
@@ -33,6 +38,7 @@ import {
   parseKillerName,
   parseUnifiedDiff,
   readBaselineSnapshot,
+  repoRelativePath,
   resolvePythonBin,
   runCheck,
   runProveRed,
@@ -1766,5 +1772,223 @@ describe('v0.4 Bugbot & cross-runner hardening regressions', () => {
     } finally {
       g.__MP_M__ = prevM;
     }
+  });
+
+  it('supports .mutaprobe.json testExclude, detects pre-built dist self-imports, warns on skipped --stamp, and wires action.yml v0.4.1 parity', async () => {
+    // 1. loadScopes testExclude validation & isTestExcluded matching
+    const scopeDir = makeTempDir('mp-scope-excl-');
+    fs.writeFileSync(path.join(scopeDir, '.mutaprobe.json'), JSON.stringify({ testExclude: 'bad' }));
+    expect(loadScopes(scopeDir).ok).toBe(false);
+    fs.writeFileSync(path.join(scopeDir, '.mutaprobe.json'), JSON.stringify({ testExclude: ['/abs/path.test.ts'] }));
+    expect(loadScopes(scopeDir).ok).toBe(false);
+
+    expect(isTestExcluded('tests/integration/db.test.ts', ['tests/integration/**'])).toBe(true);
+    expect(isTestExcluded('unit.test.ts', ['packages/app/tests/e2e/**'], 'packages/app/tests/e2e/login.test.ts')).toBe(true);
+    expect(isTestExcluded('tests/unit/auth.test.ts', ['tests/integration/**'])).toBe(false);
+
+    // End-to-end runCheck on node:test repo: broken integration test fails baseline without testExclude and passes with it
+    const nodeDir = makeTempDir('mp-test-exclude-e2e-');
+    initGitRepo(nodeDir);
+    fs.mkdirSync(path.join(nodeDir, 'src'));
+    fs.mkdirSync(path.join(nodeDir, 'test'));
+    fs.writeFileSync(path.join(nodeDir, 'src', 'calc.js'), 'exports.abs = (n) => (n < 0 ? -n : n);\n');
+    fs.writeFileSync(
+      path.join(nodeDir, 'test', 'unit.test.js'),
+      [
+        "const test = require('node:test');",
+        "const assert = require('node:assert/strict');",
+        "const { abs } = require('../src/calc.js');",
+        "test('abs handles negative, positive, and zero', () => {",
+        '  assert.equal(abs(-2), 2);',
+        '  assert.equal(abs(3), 3);',
+        '  assert.equal(abs(0), 0);',
+        '});',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(nodeDir, 'test', 'integration.test.js'),
+      "const test = require('node:test');\ntest('external service', () => { throw new Error('no external db'); });\n",
+    );
+    commitAll(nodeDir, 'base');
+    fs.writeFileSync(path.join(nodeDir, 'src', 'calc.js'), 'exports.abs = (n) => {\n  if (n < 0) return -n;\n  return n;\n};\n');
+
+    const failWithoutExclude = await runCheck({ cwd: nodeDir, runner: 'node', confirmKills: false });
+    expect(failWithoutExclude.verdict).toBe('BASELINE_FAILED');
+
+    fs.writeFileSync(path.join(nodeDir, '.mutaprobe.json'), JSON.stringify({ testExclude: ['test/integration.test.js'] }));
+    const passWithExclude = await runCheck({ cwd: nodeDir, runner: 'node', strict: true, confirmKills: false });
+    expect(passWithExclude.verdict).toBe('PASS');
+    expect(passWithExclude.summary.killed).toBeGreaterThan(0);
+
+    // 2. detectPrebuiltSelfImport detects package-name imports pointing to dist/ and returns null for src/ imports
+    const distPkgDir = makeTempDir('mp-prebuilt-dist-');
+    fs.mkdirSync(path.join(distPkgDir, 'src'));
+    fs.mkdirSync(path.join(distPkgDir, 'test'));
+    fs.writeFileSync(
+      path.join(distPkgDir, 'package.json'),
+      JSON.stringify({ name: 'demo-lib', type: 'module', exports: { '.': { default: './dist/index.js' } } }),
+    );
+    fs.writeFileSync(path.join(distPkgDir, 'test', 'index.test.ts'), "import { fn } from 'demo-lib';\nexpect(fn()).toBe(1);\n");
+    expect(detectPrebuiltSelfImport(distPkgDir)).toContain('tests import "demo-lib"');
+
+    fs.writeFileSync(path.join(distPkgDir, 'test', 'index.test.ts'), "import { fn } from '../src/index.js';\nexpect(fn()).toBe(1);\n");
+    expect(detectPrebuiltSelfImport(distPkgDir)).toBeNull();
+
+    // 2b. Edge cases for detectPrebuiltSelfImport (subpath, dynamic import, exports.types, import type, testExclude)
+    const scopedDir = makeTempDir('mp-prebuilt-scoped-');
+    fs.mkdirSync(path.join(scopedDir, 'test', 'e2e'), { recursive: true });
+    fs.writeFileSync(
+      path.join(scopedDir, 'package.json'),
+      JSON.stringify({
+        name: '@acme/sdk',
+        type: 'module',
+        exports: { '.': { types: './dist/index.d.ts', import: './src/index.ts' } },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(scopedDir, 'test', 'unit.test.ts'),
+      "import type { SdkConfig } from '@acme/sdk';\nimport { init } from '../src/index.js';\nexpect(init()).toBeDefined();\n",
+    );
+    expect(detectPrebuiltSelfImport(scopedDir)).toBeNull();
+
+    fs.writeFileSync(
+      path.join(scopedDir, 'package.json'),
+      JSON.stringify({
+        name: '@acme/sdk',
+        type: 'module',
+        main: './dist/index.js',
+        exports: { '.': { types: './dist/index.d.ts' }, './client': './dist/client.js' },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(scopedDir, 'test', 'e2e', 'client.test.ts'),
+      [
+        'import type {',
+        '  ClientOptions,',
+        '  SdkResponse,',
+        "} from '@acme/sdk';",
+        "import { type TransportConfig } from '@acme/sdk';",
+        "import { init } from '../../src/index.js';",
+        'expect(init()).toBeDefined();',
+      ].join('\n'),
+    );
+    expect(detectPrebuiltSelfImport(scopedDir)).toBeNull();
+
+    fs.writeFileSync(
+      path.join(scopedDir, 'test', 'e2e', 'client.test.ts'),
+      "import { type ClientOptions, createClient } from '@acme/sdk/client';\nexpect(createClient()).toBeDefined();\n",
+    );
+    expect(detectPrebuiltSelfImport(scopedDir, ['test/e2e/**'], scopedDir)).toBeNull();
+    expect(detectPrebuiltSelfImport(scopedDir)).toContain('tests import "@acme/sdk"');
+
+    fs.writeFileSync(
+      path.join(scopedDir, 'test', 'e2e', 'client.test.ts'),
+      "it('loads dynamically', async () => {\n  const m = await import('@acme/sdk');\n  expect(m).toBeDefined();\n});\n",
+    );
+    expect(detectPrebuiltSelfImport(scopedDir)).toContain('tests import "@acme/sdk"');
+
+    // 2c. Legacy Vitest exclude merging + monorepo sub-package prefix stripping + repoRelativePath symlink resolution
+    const legacyExcludes = buildLegacyVitestExclude(
+      path.join(scopedDir, 'packages', 'app'),
+      scopedDir,
+      ['packages/app/tests/integration', 'tests/other/**'],
+    );
+    expect(legacyExcludes).toContain('**/cypress/**');
+    expect(legacyExcludes).toContain('tests/integration');
+    expect(legacyExcludes).toContain('tests/integration/**');
+    expect(legacyExcludes).toContain('tests/other/**');
+
+    const linkRoot = makeTempDir('mp-sym-link-');
+    const realTarget = makeTempDir('mp-sym-real-');
+    const symBase = path.join(linkRoot, 'workspace-link');
+    fs.symlinkSync(realTarget, symBase);
+    fs.mkdirSync(path.join(realTarget, 'tests'));
+    const linkedTestFile = path.join(symBase, 'tests', 'a.test.ts');
+    fs.writeFileSync(linkedTestFile, '');
+    expect(repoRelativePath(realTarget, linkedTestFile)).toBe('tests/a.test.ts');
+
+    // 3. CLI --stamp emits stderr notice in --files, --base dirty, and --staged dirty modes without corrupting --format json stdout
+    const stampDir = makeTempDir('mp-stamp-warn-');
+    initGitRepo(stampDir);
+    fs.mkdirSync(path.join(stampDir, 'tests'));
+    fs.writeFileSync(path.join(stampDir, 'tests', 'a.test.js'), "const assert = require('node:assert/strict');\ntest('ok', () => { assert.equal(1, 1); });\n");
+    commitAll(stampDir, 'base');
+    fs.writeFileSync(path.join(stampDir, 'untracked.txt'), 'dirty\n');
+
+    const stderrChunks: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    }) as typeof process.stderr.write);
+    try {
+      await runCheck({ cwd: stampDir, mode: 'files', files: ['tests/a.test.js'], stamp: true, auditOnly: false });
+      await runCheck({ cwd: stampDir, mode: 'range', baseRef: 'HEAD', stamp: true, auditOnly: false });
+      await runCheck({ cwd: stampDir, mode: 'staged', stamp: true, auditOnly: false });
+    } finally {
+      stderrSpy.mockRestore();
+    }
+    const combinedStderr = stderrChunks.join('');
+    expect(combinedStderr).toContain('--stamp skipped in --files mode');
+    expect(combinedStderr).toContain('--stamp skipped because the git worktree has uncommitted or untracked files');
+    expect(combinedStderr).toContain('--stamp skipped because the git worktree has unstaged or untracked files');
+
+    const cliDist = path.resolve(process.cwd(), 'dist', 'cli.js');
+    if (fs.existsSync(cliDist)) {
+      const filesStampRes = spawnSync(
+        process.execPath,
+        [cliDist, 'check', '--files', 'tests/a.test.js', '--stamp', '--format', 'json'],
+        { cwd: stampDir, encoding: 'utf8' },
+      );
+      expect(filesStampRes.status).toBe(EXIT_CODES.PASS);
+      expect(() => JSON.parse(filesStampRes.stdout)).not.toThrow();
+      expect(filesStampRes.stderr).toContain('--stamp skipped in --files mode');
+
+      const dirtyStampRes = spawnSync(
+        process.execPath,
+        [cliDist, 'check', '--base', 'HEAD', '--stamp', '--format', 'json'],
+        { cwd: stampDir, encoding: 'utf8' },
+      );
+      expect(dirtyStampRes.status).toBe(EXIT_CODES.PASS);
+      expect(() => JSON.parse(dirtyStampRes.stdout)).not.toThrow();
+      expect(dirtyStampRes.stderr).toContain('--stamp skipped because the git worktree has uncommitted or untracked files');
+    }
+
+    // 4. action.yml parity check for prove-red, guard, and v0.4.1
+    const actionYml = fs.readFileSync(path.resolve(process.cwd(), 'action.yml'), 'utf8');
+    expect(actionYml).toContain('prove-red:');
+    expect(actionYml).toContain('guard:');
+    expect(actionYml).toContain('mutaprobe@0.4.1');
+
+    // 5. Exclude test-dir dotfiles and nested test fixtures/, and treat pytest.warns / deprecated_call / assertWarns as assertions
+    expect(isTestFile('test/lint/eslint/esm/.eslintrc.cjs')).toBe(false);
+    expect(isSupportedCodeFile('test/lint/eslint/esm/.eslintrc.cjs')).toBe(false);
+    expect(isTestFile('test/reporter-plugins/fixtures/basic.js')).toBe(false);
+    expect(isSupportedCodeFile('test/reporter-plugins/fixtures/basic.js')).toBe(false);
+    expect(isTestFile('tests/__fixtures__/sample.py')).toBe(false);
+    expect(isSupportedCodeFile('tests/__fixtures__/sample.py')).toBe(false);
+
+    expect(isTestFile('fixtures/vitest-app/tests/auth.test.ts')).toBe(true);
+    expect(isTestFile('tests/fixtures.test.ts')).toBe(true);
+    expect(isSupportedCodeFile('src/fixtures/data.ts')).toBe(true);
+
+    const pyWarnsFindings = auditPythonTestFile({
+      relPath: 'tests/test_deprecations.py',
+      content: [
+        'import pytest, unittest',
+        'def test_warns():',
+        "    with pytest.warns(DeprecationWarning, match='deprecated'):",
+        '        call_old()',
+        'def test_deprecated_call():',
+        '    with pytest.deprecated_call():',
+        '        call_legacy()',
+        'class TestWarn(unittest.TestCase):',
+        '    def test_u(self):',
+        '        with self.assertWarns(UserWarning):',
+        '            warn_user()',
+      ].join('\n'),
+      addedLines: new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+      removedLines: [],
+    });
+    expect(pyWarnsFindings).toEqual([]);
   });
 });

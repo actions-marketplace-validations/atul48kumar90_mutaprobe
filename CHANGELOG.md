@@ -2,6 +2,17 @@
 
 All notable changes to `mutaprobe` are documented in this file.
 
+## [0.4.1] - 2026-12-13
+
+### Added
+- **`.mutaprobe.json` `testExclude` globs**: excludes matched integration/docs test suites from baseline and mutant runs across Vitest, Node (`node:test`), Bun (`bun test`), Jest, and Python (`pytest`/`unittest`).
+- **GitHub Action `prove-red` & `guard` inputs**: exposed `prove-red` and `guard` in `action.yml` with pinned `mutaprobe@0.4.1`.
+
+### Fixed
+- **Actionable pre-built `dist/` import diagnostic**: when changed lines report zero test coverage, checks if `package.json` `main`/`module`/`exports` points to `dist/` or `build/` and tests import the package name instead of `src/`, appending a clear hint.
+- **Clear `--stamp` skip warning**: writes a diagnostic message to `stderr` whenever `--stamp` skips writing `.git/mutaprobe-stamp.json` (in `--files` mode or on a dirty worktree).
+- **Reduced test-file & Python warning audit false positives**: excluded dotfiles (e.g. `.eslintrc.cjs`) and nested test `fixtures/`/`__fixtures__/` paths from `isTestFile`/`isSupportedCodeFile`, and recognized Python `pytest.warns`, `pytest.deprecated_call`, `self.assertWarns`, and `self.assertWarnsRegex` assertions.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added
