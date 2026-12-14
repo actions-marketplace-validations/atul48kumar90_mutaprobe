@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & Quickstart
+    url: https://github.com/atul48kumar90/mutaprobe#readme
+    about: Usage guides, MCP setup, and CLI options
