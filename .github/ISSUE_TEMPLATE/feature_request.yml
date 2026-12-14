@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a new rule, runner, or agent integration
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What gap, test-theater pattern, or workflow friction does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How should the CLI, MCP server, or GitHub Action behave?
+    validations:
+      required: true
+  - type: input
+    id: ecosystem
+    attributes:
+      label: Affected ecosystem / runner
+      placeholder: e.g. Vitest, pytest, Claude Code, Cursor, GitHub Actions
+    validations:
+      required: false

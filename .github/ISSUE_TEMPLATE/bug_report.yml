@@ -1,0 +1,49 @@
+name: Bug report / False positive
+description: Report a bug, crash, or false positive finding
+labels:
+  - bug
+body:
+  - type: input
+    id: version
+    attributes:
+      label: mutaprobe version
+      description: Output of `mutaprobe --version`
+      placeholder: e.g. 0.4.1
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command & flags run
+      description: Exact command invoked
+      placeholder: e.g. npx mutaprobe audit --base origin/main --strict
+    validations:
+      required: true
+  - type: dropdown
+    id: runner
+    attributes:
+      label: Test runner / language
+      options:
+        - Vitest
+        - Jest
+        - Node (node:test)
+        - Bun (bun test)
+        - Python (pytest/unittest)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. actual behavior
+      description: What happened vs. what you expected (for false positives, why the test/code pattern should pass).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal repro snippet
+      description: Smallest code or test snippet / repository link that reproduces the issue.
+      render: diff
+    validations:
+      required: false
