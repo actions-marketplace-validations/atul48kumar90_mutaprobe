@@ -3,6 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/mutaprobe?color=orange)](https://www.npmjs.com/package/mutaprobe)
 [![CI](https://github.com/atul48kumar90/mutaprobe/actions/workflows/ci.yml/badge.svg)](https://github.com/atul48kumar90/mutaprobe/actions/workflows/ci.yml)
 [![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-mutaprobe-blue?logo=github)](https://github.com/marketplace/actions/mutaprobe)
+[![Glama MCP](https://glama.ai/mcp/servers/atul48kumar90/mutaprobe/badges/score.svg)](https://glama.ai/mcp/servers/atul48kumar90/mutaprobe)
 [![License: MIT](https://img.shields.io/npm/l/mutaprobe)](https://github.com/atul48kumar90/mutaprobe/blob/main/LICENSE)
 
 **Sub-second diff-scoped Mutant Schemata & AI test-theater detector for Vitest, Node (`node:test`), Bun (`bun test`), Jest, Python (`pytest`/`unittest`), monorepos, SARIF Code Scanning, and coding agents.**
@@ -132,6 +133,8 @@ npx mutaprobe init --mcp
 Exposes **only 2 lean tools** (minimal context token footprint):
 - `audit_tests` — `<100ms` static AST theater check
 - `verify_diff` — diff-scoped Mutant Schemata (auto-detects Vitest, Node, Bun, Jest, Python, and monorepos) + incremental cache + targeted repair hints
+
+Browse the MCP tools, check its quality score, or test online with [MCP Inspector](https://glama.ai/mcp/inspector) on the [Glama MCP Server listing](https://glama.ai/mcp/servers/atul48kumar90/mutaprobe).
 
 ### 3. Cross-Harness Agent Skill
 ```bash
