@@ -6,20 +6,48 @@
 [![Glama MCP](https://glama.ai/mcp/servers/atul48kumar90/mutaprobe/badges/score.svg)](https://glama.ai/mcp/servers/atul48kumar90/mutaprobe)
 [![License: MIT](https://img.shields.io/npm/l/mutaprobe)](https://github.com/atul48kumar90/mutaprobe/blob/main/LICENSE)
 
-**Sub-second diff-scoped Mutant Schemata & AI test-theater detector for Vitest, Node (`node:test`), Bun (`bun test`), Jest, Python (`pytest`/`unittest`), monorepos, SARIF Code Scanning, and coding agents.**
+**Stop AI coding agents from shipping green tests that assert nothing.**
 
-AI coding agents (Claude Code, Cursor, Codex, Antigravity, Copilot) love green checkmarks. They routinely ship tests that mock the module under test, omit or weaken assertions, echo back stubbed mock values, or stay green even when you delete an authorization check.
+Zero-LLM diff-scoped Mutant Schemata & `<100ms` static test-theater gate for **TypeScript/JS** (Vitest, Jest, `node:test`, `bun test`) and **Python** (`pytest`, `unittest`) — works locally, over MCP, in agent Stop hooks, and in GitHub Actions with **0 temp copies and 0 disk writes**.
 
-`mutaprobe` proves your diff's tests actually catch bugs — **without copying your repo to temp directories, without modifying files on disk, and without LLM API calls**:
+<p align="center">
+  <img src="https://raw.githubusercontent.com/atul48kumar90/mutaprobe/main/assets/demo.svg" alt="mutaprobe catching weak assertions and surviving THROW_DROP / AWAIT_DROP mutants in 355ms" width="880" />
+</p>
+
+---
+
+## Quickstart
+
+```bash
+# <100ms runner-agnostic static test-theater audit on your git diff
+npx mutaprobe audit
+
+# Static audit + diff-scoped in-memory Mutant Schemata (Vitest, Node, Bun, Jest, Python)
+npx mutaprobe check
+
+# One-command setup for Claude Code, Cursor, Codex, Copilot, Antigravity, MCP, and GitHub Actions
+npx mutaprobe init --all
+
+# Require newly added or edited tests to fail when the production diff is reverted
+npx mutaprobe prove-red --base origin/main
+```
+
+---
+
+## Why `mutaprobe`?
+
+AI coding agents (Claude Code, Cursor, Codex, Antigravity, Copilot) rarely leave suites red — they make them *green* by mocking the subject under test, deleting or weakening assertions, writing tautologies, or leaving critical branches untouched. Traditional mutation tools (Stryker, `mutmut`) catch weak tests, but full-repo runs are too slow for edit loops or PR gates.
 
 1. **`<100ms` Static AI Test-Theater Audit (`mutaprobe audit`)** — Runner-agnostic TypeScript/JS & Python AST audit (Vitest, Jest, Node, Bun, Python `pytest`/`unittest`, Mocha, AVA, uvu, Playwright, Supertest). Catches self-mocking (`vi.mock`, `jest.mock`, `mock.module`, `@patch`), zero-assertion tests, deleted/weakened/commented assertions, swallowed errors, skips, tautologies, mock-echo/mock-only tests, snapshot-only tests, and weak assertions.
 2. **Diff-Scoped Mutant Schemata (`mutaprobe check`)** — Auto-detects **Vitest 1–5** (1-boot in-process Vite `load()` + `provide`/`inject` on Vitest 3+, with automatic local CLI fallback on Vitest 1–2), **Node (`node:test`)**, **Bun (`bun test`)**, **Jest** (warm temp transform cache + `--runTestsByPath` + multi-file `--bail` batching), **Python (`pytest`/`unittest`)** (stdlib `ast` + `sys.meta_path` in-memory loader), and **pnpm/npm/yarn/Turbo/Nx monorepos** — with incremental `.git/mutaprobe-cache.json` caching, **SARIF 2.1.0** inline PR annotations, and **PR Truth Score ratcheting**.
 
+Verified across 100+ OSS repositories to minimize false positives — `mutaprobe audit` even surfaced real passing-but-hollow tests fixed upstream in `tinylibs/tinybench` ([#776](https://github.com/tinylibs/tinybench/pull/776)) and `giusepperaso/structura.js` ([#122](https://github.com/giusepperaso/structura.js/pull/122)).
+
 ---
 
-## Measured Speed (`npm run bench`)
+## Measured Speed & OSS Validation
 
-Measured locally on `fixtures/vitest-app` (18 deduplicated mutants across `pricing.ts` and `auth.ts`, Node v23, Vitest 3.2):
+Measured locally via `npm run bench` on `fixtures/vitest-app` (18 deduplicated mutants across `pricing.ts` and `auth.ts`, Node v23, Vitest 3.2):
 
 | Strategy | Total Time | Per Mutant | Temp Copies | Disk Writes | Result |
 |---|---:|---:|---:|---:|---|
@@ -28,7 +56,8 @@ Measured locally on `fixtures/vitest-app` (18 deduplicated mutants across `prici
 
 **5.0× faster** even on a 4-file repo — and the speedup grows with repository size because `mutaprobe` never copies files or cold-boots Vitest per mutant.
 
-### Real-World OSS Validation (50 Repos: Vitest 1.6 – 5.1, Node, Bun, Jest 30, Python)
+<details>
+<summary><strong>Real-World OSS Validation (50 Repos: Vitest 1.6 – 5.1, Node, Bun, Jest 30, Python)</strong></summary>
 
 End-to-end verified across **50 open-source repositories** spanning Vitest 1–5, React/jsdom, Vite macro plugins, AST parsers, `node:test`, `bun test`, Jest 30, Python `unittest`/`pytest`, Tape, AVA, and uvu (including SARIF 2.1.0, baseline ratchet, incremental `.git/mutaprobe-cache.json` cache hits, and zero disk writes):
 
@@ -53,43 +82,7 @@ End-to-end verified across **50 open-source repositories** spanning Vitest 1–5
 | `pallets/itsdangerous` | Python · `mutaprobe audit` | 0 theater findings | 38 ms |
 | `lukeed/klona` | JS · uvu (`mutaprobe audit`) | 0 theater findings | 5 ms |
 
----
-
-## Quickstart
-
-```bash
-# Run static test-theater audit + warm Mutant Schemata (Vitest, Node, Bun, Jest, Python) on your current git diff
-npx mutaprobe check
-
-# Run <100ms runner-agnostic static test-theater audit only (works on any TS/JS or Python test runner)
-npx mutaprobe audit
-
-# One-command setup for Claude Code Stop hook, cross-harness SKILL.md, MCP config, and GitHub Action
-npx mutaprobe init --all
-
-# Require new tests to fail when the production diff is reverted
-npx mutaprobe prove-red --base origin/main
-```
-
-### Example Output
-
-```text
-mutaprobe FAIL  score=33%  mutants=1/3 killed (1 survived, 1 uncovered)  theater=1  time=355ms
-
-Test-Theater Findings:
-  [HIGH] tests/auth.test.ts:5  WEAK_ASSERTION_ONLY
-    Test only asserts existence/non-throw (e.g. toBeDefined, not.toThrow) without checking concrete values or behavior.
-
-Surviving / Uncovered Mutants:
-  [CRITICAL] NO_COVERAGE  src/auth.ts:16  (THROW_DROP)
-    - throw new Error('Forbidden');
-    + {}
-    fix: Error `throw new Error('Forbidden');` survived removal — add a test triggering the failure path and assert it throws/rejects.
-  [CRITICAL] SURVIVED  src/auth.ts:18  (AWAIT_DROP)
-    - await repo.remove(workspaceId)
-    + repo.remove(workspaceId)
-    fix: Dropping `await` on `repo.remove(workspaceId)` went unnoticed — assert on the resolved value or post-await state.
-```
+</details>
 
 ---
 
